@@ -53,8 +53,11 @@ Install directly into Omarchy 4 (*Quattro*) as a native top-bar widget and dropd
 ```bash
 omarchy plugin add https://github.com/SonataOfSin/omacleaner.git --enable
 ```
-- Click the **OmaCleaner** widget in your top bar to view live storage usage and reclaimable space immediately (press `Escape` to close).
-- Click **Build App** inside the panel (or run `cargo build --release --workspace` inside `~/.config/omarchy/plugins/io.github.sonataofsin.omacleaner/`) to unlock **Quick Clean** and the full native GTK4/libadwaita desktop application.
+Because `omarchy plugin add` never runs build scripts automatically, build and register the native GTK4 GUI (`omacleaner`), CLI (`omacleaner-cli`), and `Super + Space` launcher entry once by either clicking **Build App** in the top-bar dropdown or running:
+```bash
+~/.config/omarchy/plugins/io.github.sonataofsin.omacleaner/install.sh
+```
+Then launch the full desktop GUI anytime with `omacleaner`, from `Super + Space` → **OmaCleaner**, or via **Open App** in the top-bar widget.
 - Reposition the bar widget anytime:
   ```bash
   omarchy bar move io.github.sonataofsin.omacleaner --section right

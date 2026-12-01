@@ -75,6 +75,7 @@ Panel {
         Quickshell.execDetached([
             "sh", "-c",
             "BIN=$(command -v omacleaner || true); " +
+            "if [ -z \"$BIN\" ] && [ -x \"$HOME/.local/bin/omacleaner\" ]; then BIN=\"$HOME/.local/bin/omacleaner\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner\" ]; then BIN=\"$1/target/release/omacleaner\"; fi; " +
             "if [ -n \"$BIN\" ]; then exec \"$BIN\"; fi",
             "sh", root.pluginDir
@@ -83,7 +84,7 @@ Panel {
 
     function buildNativeApp() {
         root.close()
-        var cmd = "cd '" + root.pluginDir + "' && cargo build --release --workspace && echo '' && echo 'OmaCleaner built! Press Enter to close.' && read"
+        var cmd = "bash '" + root.pluginDir + "/install.sh' && (\"$HOME/.local/bin/omacleaner\" >/dev/null 2>&1 &); echo ''; echo 'Done! Press Enter to close.'; read"
         Quickshell.execDetached([
             "sh", "-c",
             "if command -v xdg-terminal-exec >/dev/null 2>&1; then exec xdg-terminal-exec sh -c \"$1\"; " +
@@ -101,8 +102,10 @@ Panel {
         command: [
             "sh", "-c",
             "CLI=$(command -v omacleaner-cli || true); " +
+            "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
             "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
             "GUI=$(command -v omacleaner || true); " +
+            "if [ -z \"$GUI\" ] && [ -x \"$HOME/.local/bin/omacleaner\" ]; then GUI=\"$HOME/.local/bin/omacleaner\"; fi; " +
             "if [ -z \"$GUI\" ] && [ -x \"$1/target/release/omacleaner\" ]; then GUI=\"$1/target/release/omacleaner\"; fi; " +
             "DISK=$(df -h \"$HOME\" 2>/dev/null | awk 'NR==2 {print $3 \" used of \" $2 \" (\" $4 \" free)\"}'); " +
             "if [ -n \"$CLI\" ]; then " +
@@ -183,6 +186,7 @@ Panel {
         command: [
             "sh", "-c",
             "CLI=$(command -v omacleaner-cli || true); " +
+            "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
             "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
             "\"$CLI\" clean --quick --json 2>/dev/null",
             "sh", root.pluginDir

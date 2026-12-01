@@ -79,6 +79,7 @@ BarWidget {
         command: [
             "sh", "-c",
             "BIN=$(command -v omacleaner-cli || true); " +
+            "if [ -z \"$BIN\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then BIN=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then BIN=\"$1/target/release/omacleaner-cli\"; fi; " +
             "if [ -n \"$BIN\" ]; then \"$BIN\" scan --json 2>/dev/null; else " +
             "C=$(du -sb \"$HOME/.cache\" 2>/dev/null | awk '{print $1}'); " +
