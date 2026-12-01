@@ -48,7 +48,26 @@ Detects, previews, and safely cleans 10 distinct Linux & Omarchy maintenance cat
 
 ## Installation
 
-### Option A: Native Arch / Omarchy Package (`makepkg`)
+### Option A: Omarchy Shell Plugin (`omarchy plugin add`) — Recommended
+Install directly into Omarchy 4 (*Quattro*) as a native top-bar widget and dropdown panel:
+```bash
+omarchy plugin add https://github.com/SonataOfSin/omacleaner.git --enable
+```
+- Click the **OmaCleaner** widget in your top bar to view live storage usage and reclaimable space immediately (press `Escape` to close).
+- Click **Build App** inside the panel (or run `cargo build --release --workspace` inside `~/.config/omarchy/plugins/io.github.sonataofsin.omacleaner/`) to unlock **Quick Clean** and the full native GTK4/libadwaita desktop application.
+- Reposition the bar widget anytime:
+  ```bash
+  omarchy bar move io.github.sonataofsin.omacleaner --section right
+  ```
+- Update or remove via Omarchy's plugin manager:
+  ```bash
+  omarchy plugin update io.github.sonataofsin.omacleaner
+  omarchy plugin remove io.github.sonataofsin.omacleaner
+  ```
+
+> **Note on Privilege Boundaries**: `omarchy plugin add` never executes install hooks or requests `sudo`. The Quickshell bar widget runs as your normal user and only performs read-only scans or safe user-level Quick Clean via `omacleaner-cli`. System-level cleanups (Pacman cache, systemd journal, orphaned packages) are only available through the standalone desktop app or CLI with explicit Polkit (`pkexec`) confirmation.
+
+### Option B: Native Arch / Omarchy Package (`makepkg`)
 ```bash
 # Install build & runtime dependencies on Arch / Omarchy
 sudo env OMARCHY_ALLOW_DIRECT_PACMAN=1 pacman -S --needed base-devel cargo gtk4 libadwaita polkit pacman-contrib
@@ -58,7 +77,7 @@ cd packaging
 makepkg -si
 ```
 
-### Option B: Build from Source (`Makefile` / `Cargo`)
+### Option C: Build from Source (`Makefile` / `Cargo`)
 ```bash
 cargo build --release --workspace
 sudo make install

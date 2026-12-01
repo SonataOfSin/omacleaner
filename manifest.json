@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.sonataofsin.omacleaner",
+  "name": "OmaCleaner",
+  "version": "0.1.0",
+  "author": "SonataOfSin",
+  "license": "MIT",
+  "description": "System cleaner, cache recovery, and storage optimizer bar widget and dropdown panel for Omarchy Linux.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "BarWidget.qml"
+  },
+  "barWidget": {
+    "displayName": "OmaCleaner",
+    "category": "System",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}
