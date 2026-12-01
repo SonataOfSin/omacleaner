@@ -1,0 +1,2239 @@
+use crate::style::generate_css;
+use crate::widgets::{SegmentedStorageBar, SpaceRecoveryGauge};
+use gtk4::gdk;
+use gtk4::gio;
+use gtk4::glib;
+use gtk4::prelude::*;
+use libadwaita as adw;
+use omacleaner_core::{
+    format_bytes, AppConfig, BackgroundServiceInfo, CategoryId, CategoryScanResult,
+    CleanExecutionReport, CleanProgress, CleanupEngine, CleanupHistoryEntry, DiskAnalysisReport,
+    DiskAnalyzer, EnvironmentInfo, FullScanReport, HistoryStore, MaintenanceScheduler,
+    MaintenanceStatus, RecommendationEngine, RiskLevel, ScheduleFrequency, ScanProgress,
+    StartupEntry, StartupOptimizer, SystemPaths, ThemePalette,
+};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::mpsc;
+use std::thread;
+
+enum WorkerMessage {
+    ScanStep {
+        index: usize,
+        total: usize,
+        title: String,
+    },
+    ScanAndDiskFinished {
+        scan: FullScanReport,
+        disk: DiskAnalysisReport,
+    },
+    DiskOnlyFinished(DiskAnalysisReport),
+    CleanStep {
+        index: usize,
+        total: usize,
+        title: String,
+        dry_run: bool,
+    },
+    CleanFinished {
+        report: CleanExecutionReport,
+        rescan: FullScanReport,
+        disk: DiskAnalysisReport,
+    },
+    StartupLoaded {
+        startup: Vec<StartupEntry>,
+        services: Vec<BackgroundServiceInfo>,
+    },
+}
+
+pub struct OmaCleanerApp {
+    pub window: adw::ApplicationWindow,
+    nav_list: gtk4::ListBox,
+}
+
+impl OmaCleanerApp {
+    pub fn build(app: &adw::Application, css_provider: gtk4::CssProvider) -> Rc<Self> {
+        let paths = SystemPaths::detect();
+        let config = Rc::new(RefCell::new(AppConfig::load(&paths)));
+        let env_info = EnvironmentInfo::detect(&paths);
+        let initial_palette = {
+            let cfg = config.borrow();
+            ThemePalette::resolve(&paths, Some(&cfg.theme_preference))
+        };
+        css_provider.load_from_string(&generate_css(&initial_palette));
+
+        let last_scan: Rc<RefCell<Option<FullScanReport>>> = Rc::new(RefCell::new(None));
+        let last_disk: Rc<RefCell<Option<DiskAnalysisReport>>> = Rc::new(RefCell::new(None));
+        let is_busy = Rc::new(RefCell::new(false));
+
+        let (tx, rx) = mpsc::channel::<WorkerMessage>();
+
+        // Root ToastOverlay
+        let toast_overlay = adw::ToastOverlay::new();
+
+        // HeaderBar
+        let header = adw::HeaderBar::new();
+        let header_title_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let distro_pill = gtk4::Label::new(Some(
+            env_info
+                .omarchy_version
+                .as_ref()
+                .map(|v| format!("Omarchy {v}"))
+                .unwrap_or_else(|| env_info.distro_name.clone())
+                .as_str(),
+        ));
+        distro_pill.add_css_class("oma-pill-accent");
+        let theme_pill = gtk4::Label::new(Some(&format!("Theme: {}", initial_palette.name)));
+        theme_pill.add_css_class("oma-pill-muted");
+        header_title_box.append(&distro_pill);
+        header_title_box.append(&theme_pill);
+        header.set_title_widget(Some(&header_title_box));
+
+        // Theme selector dropdown in HeaderBar
+        let theme_names = [
+            "Auto (Omarchy Live)",
+            "Tokyo Night",
+            "Matte Black",
+            "Catppuccin Mocha",
+            "Kanagawa",
+            "Nord",
+        ];
+        let theme_ids = [
+            "auto",
+            "tokyo-night",
+            "matte-black",
+            "catppuccin-mocha",
+            "kanagawa",
+            "nord",
+        ];
+        let theme_dropdown = gtk4::DropDown::from_strings(&theme_names);
+        theme_dropdown.set_tooltip_text(Some("Switch color palette or follow live Omarchy theme"));
+        {
+            let pref = config.borrow().theme_preference.clone();
+            let idx = theme_ids.iter().position(|&id| id == pref).unwrap_or(0);
+            theme_dropdown.set_selected(idx as u32);
+        }
+        header.pack_end(&theme_dropdown);
+
+        let header_scan_btn = gtk4::Button::with_label("Scan System");
+        header_scan_btn.set_icon_name("view-refresh-symbolic");
+        header_scan_btn.set_tooltip_text(Some("Rescan system caches and storage"));
+        header.pack_start(&header_scan_btn);
+
+        // Top Progress Banner (Revealer — non-blocking real-time scan/clean status)
+        let progress_revealer = gtk4::Revealer::builder()
+            .transition_type(gtk4::RevealerTransitionType::SlideDown)
+            .reveal_child(false)
+            .build();
+        let progress_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        progress_box.add_css_class("oma-progress-banner");
+        let progress_label = gtk4::Label::new(Some("Initializing system scan..."));
+        progress_label.set_halign(gtk4::Align::Start);
+        progress_label.add_css_class("oma-mono");
+        let progress_bar = gtk4::ProgressBar::new();
+        progress_box.append(&progress_label);
+        progress_box.append(&progress_bar);
+        progress_revealer.set_child(Some(&progress_box));
+
+        // Left Sidebar + Main Stack
+        let split_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 0);
+        split_box.set_vexpand(true);
+        split_box.set_hexpand(true);
+
+        let sidebar = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        sidebar.set_width_request(232);
+        sidebar.add_css_class("oma-sidebar");
+
+        let brand_box = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        brand_box.set_margin_start(8);
+        brand_box.set_margin_top(4);
+        brand_box.set_margin_bottom(8);
+        let brand_title = gtk4::Label::new(Some("OMACLEANER"));
+        brand_title.set_halign(gtk4::Align::Start);
+        brand_title.add_css_class("oma-brand-title");
+        let brand_sub = gtk4::Label::new(Some("SYSTEM OPTIMIZER"));
+        brand_sub.set_halign(gtk4::Align::Start);
+        brand_sub.add_css_class("oma-brand-sub");
+        brand_box.append(&brand_title);
+        brand_box.append(&brand_sub);
+        sidebar.append(&brand_box);
+
+        let nav_list = gtk4::ListBox::new();
+        nav_list.set_selection_mode(gtk4::SelectionMode::Single);
+        nav_list.add_css_class("oma-nav-list");
+        nav_list.set_vexpand(true);
+
+        let nav_items = [
+            ("dashboard", "utilities-system-monitor-symbolic", "Dashboard"),
+            ("cleanup", "user-trash-symbolic", "Smart Cleanup"),
+            ("analyzer", "drive-harddisk-symbolic", "Disk Analyzer"),
+            ("maintenance", "preferences-system-time-symbolic", "Auto Maintenance"),
+            ("startup", "system-run-symbolic", "Startup & Services"),
+            ("history", "document-open-recent-symbolic", "Cleanup History"),
+        ];
+
+        for (_id, icon, label) in &nav_items {
+            let row_box = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            let img = gtk4::Image::from_icon_name(icon);
+            let lbl = gtk4::Label::new(Some(label));
+            lbl.set_halign(gtk4::Align::Start);
+            row_box.append(&img);
+            row_box.append(&lbl);
+            let row = gtk4::ListBoxRow::new();
+            row.set_child(Some(&row_box));
+            nav_list.append(&row);
+        }
+        sidebar.append(&nav_list);
+
+        // Safety footer badge in sidebar
+        let safety_footer = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        safety_footer.add_css_class("oma-card-elevated");
+        let shield_lbl = gtk4::Label::new(Some("Safety Shield Active"));
+        shield_lbl.set_halign(gtk4::Align::Start);
+        shield_lbl.add_css_class("oma-card-title");
+        let shield_sub = gtk4::Label::new(Some(
+            "Personal files, logins & core packages strictly protected.",
+        ));
+        shield_sub.set_wrap(true);
+        shield_sub.set_xalign(0.0);
+        shield_sub.add_css_class("oma-muted");
+        safety_footer.append(&shield_lbl);
+        safety_footer.append(&shield_sub);
+        sidebar.append(&safety_footer);
+
+        let nav_stack = gtk4::Stack::builder()
+            .transition_type(gtk4::StackTransitionType::Crossfade)
+            .transition_duration(180)
+            .hexpand(true)
+            .vexpand(true)
+            .build();
+
+        // =========================================================================
+        // 1. DASHBOARD VIEW
+        // =========================================================================
+        let dash_scroll = scrolled_page();
+        let dash_root = page_container();
+
+        let hero_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 26);
+        hero_card.add_css_class("oma-hero-card");
+
+        let recovery_gauge = SpaceRecoveryGauge::new(initial_palette.clone());
+        hero_card.append(&recovery_gauge.area);
+
+        let hero_right = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        hero_right.set_hexpand(true);
+        hero_right.set_valign(gtk4::Align::Center);
+
+        let hero_eyebrow = gtk4::Label::new(Some("SYSTEM STORAGE & RECOVERY OVERVIEW"));
+        hero_eyebrow.set_halign(gtk4::Align::Start);
+        hero_eyebrow.add_css_class("oma-eyebrow");
+
+        let hero_storage_headline = gtk4::Label::new(Some("Scanning system storage..."));
+        hero_storage_headline.set_halign(gtk4::Align::Start);
+        hero_storage_headline.add_css_class("oma-metric-lg");
+
+        let hero_storage_sub =
+            gtk4::Label::new(Some("Calculating safe cache, log, and package recovery..."));
+        hero_storage_sub.set_halign(gtk4::Align::Start);
+        hero_storage_sub.add_css_class("oma-muted");
+
+        let dash_storage_bar = SegmentedStorageBar::new(initial_palette.clone());
+
+        let hero_actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        hero_actions.set_margin_top(4);
+
+        let dash_scan_btn = gtk4::Button::with_label("Scan");
+        dash_scan_btn.add_css_class("oma-btn-deep");
+
+        let quick_clean_btn = gtk4::Button::with_label("Quick Clean");
+        quick_clean_btn.add_css_class("oma-btn-primary");
+        quick_clean_btn.set_tooltip_text(Some(
+            "Safely clean low-risk user caches, thumbnails, and stale temp files",
+        ));
+
+        let deep_clean_btn = gtk4::Button::with_label("Deep Clean...");
+        deep_clean_btn.add_css_class("oma-btn-deep");
+        deep_clean_btn.set_tooltip_text(Some(
+            "Preview and clean all categories including Pacman cache, journal logs, orphans & Trash",
+        ));
+
+        hero_actions.append(&dash_scan_btn);
+        hero_actions.append(&quick_clean_btn);
+        hero_actions.append(&deep_clean_btn);
+
+        hero_right.append(&hero_eyebrow);
+        hero_right.append(&hero_storage_headline);
+        hero_right.append(&dash_storage_bar.area);
+        hero_right.append(&hero_storage_sub);
+        hero_right.append(&hero_actions);
+        hero_card.append(&hero_right);
+        dash_root.append(&hero_card);
+
+        // Dashboard lower 2-column grid
+        let dash_columns = gtk4::Box::new(gtk4::Orientation::Horizontal, 18);
+        dash_columns.set_homogeneous(true);
+
+        // Left column: Recommendations + Storage Analyzer Snapshot
+        let dash_col_left = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+
+        let rec_card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        rec_card.add_css_class("oma-card");
+        let rec_title = gtk4::Label::new(Some("Cleanup Recommendations"));
+        rec_title.set_halign(gtk4::Align::Start);
+        rec_title.add_css_class("oma-card-title");
+        let rec_list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        rec_card.append(&rec_title);
+        rec_card.append(&rec_list_box);
+        dash_col_left.append(&rec_card);
+
+        let dash_analyzer_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        dash_analyzer_card.add_css_class("oma-card");
+        let da_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let da_title = gtk4::Label::new(Some("Storage Breakdown"));
+        da_title.set_halign(gtk4::Align::Start);
+        da_title.set_hexpand(true);
+        da_title.add_css_class("oma-card-title");
+        let open_analyzer_btn = gtk4::Button::with_label("Full Analyzer →");
+        open_analyzer_btn.add_css_class("flat");
+        da_hdr.append(&da_title);
+        da_hdr.append(&open_analyzer_btn);
+        let dash_slices_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        dash_analyzer_card.append(&da_hdr);
+        dash_analyzer_card.append(&dash_slices_box);
+        dash_col_left.append(&dash_analyzer_card);
+
+        // Right column: Auto Maintenance Status + Recent Cleanup History
+        let dash_col_right = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+
+        let dash_maint_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        dash_maint_card.add_css_class("oma-card");
+        let dm_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let dm_title = gtk4::Label::new(Some("Automatic Maintenance"));
+        dm_title.set_halign(gtk4::Align::Start);
+        dm_title.set_hexpand(true);
+        dm_title.add_css_class("oma-card-title");
+        let dash_maint_badge = gtk4::Label::new(Some("Disabled"));
+        dash_maint_badge.add_css_class("oma-pill-muted");
+        let open_maint_btn = gtk4::Button::with_label("Configure →");
+        open_maint_btn.add_css_class("flat");
+        dm_hdr.append(&dm_title);
+        dm_hdr.append(&dash_maint_badge);
+        dm_hdr.append(&open_maint_btn);
+        let dash_maint_desc = gtk4::Label::new(Some("Checking systemd --user schedule..."));
+        dash_maint_desc.set_wrap(true);
+        dash_maint_desc.set_xalign(0.0);
+        dash_maint_desc.add_css_class("oma-muted");
+        dash_maint_card.append(&dm_hdr);
+        dash_maint_card.append(&dash_maint_desc);
+        dash_col_right.append(&dash_maint_card);
+
+        let dash_hist_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        dash_hist_card.add_css_class("oma-card");
+        let dh_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let dh_title = gtk4::Label::new(Some("Recent Cleanup History"));
+        dh_title.set_halign(gtk4::Align::Start);
+        dh_title.set_hexpand(true);
+        dh_title.add_css_class("oma-card-title");
+        let open_hist_btn = gtk4::Button::with_label("All Logs →");
+        open_hist_btn.add_css_class("flat");
+        dh_hdr.append(&dh_title);
+        dh_hdr.append(&open_hist_btn);
+        let dash_hist_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        dash_hist_card.append(&dh_hdr);
+        dash_hist_card.append(&dash_hist_box);
+        dash_col_right.append(&dash_hist_card);
+
+        dash_columns.append(&dash_col_left);
+        dash_columns.append(&dash_col_right);
+        dash_root.append(&dash_columns);
+        dash_scroll.set_child(Some(&dash_root));
+        nav_stack.add_named(&dash_scroll, Some("dashboard"));
+
+        // =========================================================================
+        // 2. SMART CLEANUP VIEW
+        // =========================================================================
+        let cleanup_scroll = scrolled_page();
+        let cleanup_root = page_container();
+
+        let cleanup_header_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 14);
+        cleanup_header_card.add_css_class("oma-card");
+        let ch_text_box = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        ch_text_box.set_hexpand(true);
+        let ch_title = gtk4::Label::new(Some("Smart System Cleanup"));
+        ch_title.set_halign(gtk4::Align::Start);
+        ch_title.add_css_class("oma-section-title");
+        let cleanup_selected_lbl =
+            gtk4::Label::new(Some("Select categories below to inspect or clean."));
+        cleanup_selected_lbl.set_halign(gtk4::Align::Start);
+        cleanup_selected_lbl.add_css_class("oma-muted");
+        ch_text_box.append(&ch_title);
+        ch_text_box.append(&cleanup_selected_lbl);
+
+        let select_safe_btn = gtk4::Button::with_label("Safe Defaults");
+        select_safe_btn.add_css_class("oma-btn-deep");
+        let dry_run_selected_btn = gtk4::Button::with_label("Dry-Run Selected");
+        dry_run_selected_btn.add_css_class("oma-btn-deep");
+        let clean_selected_btn = gtk4::Button::with_label("Preview & Clean...");
+        clean_selected_btn.add_css_class("oma-btn-primary");
+
+        cleanup_header_card.append(&ch_text_box);
+        cleanup_header_card.append(&select_safe_btn);
+        cleanup_header_card.append(&dry_run_selected_btn);
+        cleanup_header_card.append(&clean_selected_btn);
+        cleanup_root.append(&cleanup_header_card);
+
+        let cleanup_categories_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        cleanup_root.append(&cleanup_categories_box);
+        cleanup_scroll.set_child(Some(&cleanup_root));
+        nav_stack.add_named(&cleanup_scroll, Some("cleanup"));
+
+        // =========================================================================
+        // 3. DISK ANALYZER VIEW
+        // =========================================================================
+        let analyzer_scroll = scrolled_page();
+        let analyzer_root = page_container();
+
+        let analyzer_top_card = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+        analyzer_top_card.add_css_class("oma-card");
+
+        let at_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let at_title_box = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        at_title_box.set_hexpand(true);
+        let at_title = gtk4::Label::new(Some("Visual Storage Analyzer"));
+        at_title.set_halign(gtk4::Align::Start);
+        at_title.add_css_class("oma-section-title");
+        let analyzer_summary_lbl = gtk4::Label::new(Some(
+            "Read-only storage breakdown — personal files are never automatically deleted.",
+        ));
+        analyzer_summary_lbl.set_halign(gtk4::Align::Start);
+        analyzer_summary_lbl.add_css_class("oma-muted");
+        at_title_box.append(&at_title);
+        at_title_box.append(&analyzer_summary_lbl);
+
+        let threshold_labels = ["Large >= 50 MB", "Large >= 100 MB", "Large >= 250 MB", "Large >= 500 MB"];
+        let threshold_values: [u64; 4] = [50, 100, 250, 500];
+        let threshold_dropdown = gtk4::DropDown::from_strings(&threshold_labels);
+        threshold_dropdown.set_selected(1);
+        let rescan_disk_btn = gtk4::Button::with_label("Rescan Disk");
+        rescan_disk_btn.add_css_class("oma-btn-deep");
+
+        at_hdr.append(&at_title_box);
+        at_hdr.append(&threshold_dropdown);
+        at_hdr.append(&rescan_disk_btn);
+
+        let analyzer_bar = SegmentedStorageBar::new(initial_palette.clone());
+        let analyzer_legend_box = gtk4::FlowBox::builder()
+            .selection_mode(gtk4::SelectionMode::None)
+            .max_children_per_line(4)
+            .column_spacing(12)
+            .row_spacing(8)
+            .build();
+
+        analyzer_top_card.append(&at_hdr);
+        analyzer_top_card.append(&analyzer_bar.area);
+        analyzer_top_card.append(&analyzer_legend_box);
+        analyzer_root.append(&analyzer_top_card);
+
+        let analyzer_cols = gtk4::Box::new(gtk4::Orientation::Horizontal, 18);
+        analyzer_cols.set_homogeneous(true);
+
+        let dirs_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        dirs_card.add_css_class("oma-card");
+        let dirs_title = gtk4::Label::new(Some("Largest Directories"));
+        dirs_title.set_halign(gtk4::Align::Start);
+        dirs_title.add_css_class("oma-card-title");
+        let largest_dirs_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        dirs_card.append(&dirs_title);
+        dirs_card.append(&largest_dirs_box);
+
+        let files_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        files_card.add_css_class("oma-card");
+        let files_title = gtk4::Label::new(Some("Unusually Large Files (Read-Only Inspection)"));
+        files_title.set_halign(gtk4::Align::Start);
+        files_title.add_css_class("oma-card-title");
+        let largest_files_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        files_card.append(&files_title);
+        files_card.append(&largest_files_box);
+
+        analyzer_cols.append(&dirs_card);
+        analyzer_cols.append(&files_card);
+        analyzer_root.append(&analyzer_cols);
+        analyzer_scroll.set_child(Some(&analyzer_root));
+        nav_stack.add_named(&analyzer_scroll, Some("analyzer"));
+
+        // =========================================================================
+        // 4. AUTOMATIC MAINTENANCE VIEW
+        // =========================================================================
+        let maint_scroll = scrolled_page();
+        let maint_root = page_container();
+
+        let maint_top_card = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        maint_top_card.add_css_class("oma-card");
+
+        let mt_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let mt_txt = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        mt_txt.set_hexpand(true);
+        let mt_title = gtk4::Label::new(Some("Scheduled Automatic Maintenance"));
+        mt_title.set_halign(gtk4::Align::Start);
+        mt_title.add_css_class("oma-section-title");
+        let mt_sub = gtk4::Label::new(Some(
+            "Powered by a native systemd --user timer — zero background daemon overhead when idle.",
+        ));
+        mt_sub.set_halign(gtk4::Align::Start);
+        mt_sub.add_css_class("oma-muted");
+        mt_txt.append(&mt_title);
+        mt_txt.append(&mt_sub);
+
+        let auto_enable_switch = gtk4::Switch::builder()
+            .valign(gtk4::Align::Center)
+            .active(config.borrow().auto_maintenance_enabled)
+            .build();
+        mt_hdr.append(&mt_txt);
+        mt_hdr.append(&auto_enable_switch);
+        maint_top_card.append(&mt_hdr);
+
+        // Schedule & Retention Limits Grid
+        let limits_grid = gtk4::Grid::builder()
+            .column_spacing(20)
+            .row_spacing(12)
+            .build();
+
+        let freq_lbl = gtk4::Label::new(Some("Cleaning Schedule:"));
+        freq_lbl.set_halign(gtk4::Align::Start);
+        let freq_dropdown = gtk4::DropDown::from_strings(&["Daily", "Weekly", "Monthly"]);
+        {
+            let f_idx = match config.borrow().schedule_frequency {
+                ScheduleFrequency::Daily => 0,
+                ScheduleFrequency::Weekly => 1,
+                ScheduleFrequency::Monthly => 2,
+            };
+            freq_dropdown.set_selected(f_idx);
+        }
+
+        let keep_lbl = gtk4::Label::new(Some("Pacman Cache Versions to Retain:"));
+        keep_lbl.set_halign(gtk4::Align::Start);
+        let keep_spin = gtk4::SpinButton::with_range(1.0, 5.0, 1.0);
+        keep_spin.set_value(config.borrow().pacman_keep_versions as f64);
+
+        let j_lbl = gtk4::Label::new(Some("Systemd Journal Size Cap (MB):"));
+        j_lbl.set_halign(gtk4::Align::Start);
+        let j_spin = gtk4::SpinButton::with_range(100.0, 4096.0, 50.0);
+        j_spin.set_value(config.borrow().journal_max_size_mb as f64);
+
+        let tmp_lbl = gtk4::Label::new(Some("Temp File Minimum Age (Hours):"));
+        tmp_lbl.set_halign(gtk4::Align::Start);
+        let tmp_spin = gtk4::SpinButton::with_range(6.0, 336.0, 6.0);
+        tmp_spin.set_value(config.borrow().temp_file_min_age_hours as f64);
+
+        limits_grid.attach(&freq_lbl, 0, 0, 1, 1);
+        limits_grid.attach(&freq_dropdown, 1, 0, 1, 1);
+        limits_grid.attach(&keep_lbl, 2, 0, 1, 1);
+        limits_grid.attach(&keep_spin, 3, 0, 1, 1);
+        limits_grid.attach(&j_lbl, 0, 1, 1, 1);
+        limits_grid.attach(&j_spin, 1, 1, 1, 1);
+        limits_grid.attach(&tmp_lbl, 2, 1, 1, 1);
+        limits_grid.attach(&tmp_spin, 3, 1, 1, 1);
+        maint_top_card.append(&limits_grid);
+
+        let maint_unit_status_lbl = gtk4::Label::new(Some(""));
+        maint_unit_status_lbl.set_halign(gtk4::Align::Start);
+        maint_unit_status_lbl.add_css_class("oma-mono");
+        maint_unit_status_lbl.add_css_class("oma-muted");
+        maint_top_card.append(&maint_unit_status_lbl);
+
+        let maint_btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let save_schedule_btn = gtk4::Button::with_label("Save & Apply Schedule");
+        save_schedule_btn.add_css_class("oma-btn-primary");
+        let run_maint_now_btn = gtk4::Button::with_label("Run Safe Maintenance Now");
+        run_maint_now_btn.add_css_class("oma-btn-deep");
+        maint_btn_row.append(&save_schedule_btn);
+        maint_btn_row.append(&run_maint_now_btn);
+        maint_top_card.append(&maint_btn_row);
+        maint_root.append(&maint_top_card);
+
+        // Per-category Auto-Clean toggles
+        let maint_cats_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        maint_cats_card.add_css_class("oma-card");
+        let mc_title = gtk4::Label::new(Some("Categories Enabled for Unattended Cleaning"));
+        mc_title.set_halign(gtk4::Align::Start);
+        mc_title.add_css_class("oma-card-title");
+        let mc_note = gtk4::Label::new(Some(
+            "High-impact operations (Orphaned Packages & Trash) are permanently locked out of unattended runs for safety.",
+        ));
+        mc_note.set_halign(gtk4::Align::Start);
+        mc_note.add_css_class("oma-muted");
+        maint_cats_card.append(&mc_title);
+        maint_cats_card.append(&mc_note);
+
+        let mut auto_cat_switches: Vec<(CategoryId, gtk4::Switch)> = Vec::new();
+        for &cat in CategoryId::ALL {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.add_css_class("oma-row-item");
+            let icon = gtk4::Image::from_icon_name(cat.icon_name());
+            let txt = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            txt.set_hexpand(true);
+            let t = gtk4::Label::new(Some(cat.title()));
+            t.set_halign(gtk4::Align::Start);
+            t.add_css_class("oma-card-title");
+            let s = gtk4::Label::new(Some(cat.subtitle()));
+            s.set_halign(gtk4::Align::Start);
+            s.add_css_class("oma-muted");
+            txt.append(&t);
+            txt.append(&s);
+
+            row.append(&icon);
+            row.append(&txt);
+
+            if cat.is_allowed_in_auto_maintenance() {
+                let sw = gtk4::Switch::builder()
+                    .valign(gtk4::Align::Center)
+                    .active(config.borrow().auto_clean_categories.contains(&cat))
+                    .build();
+                row.append(&sw);
+                auto_cat_switches.push((cat, sw));
+            } else {
+                let locked_pill = gtk4::Label::new(Some("Manual Only (Safety Lock)"));
+                locked_pill.add_css_class("oma-pill-warn");
+                row.append(&locked_pill);
+            }
+            maint_cats_card.append(&row);
+        }
+        maint_root.append(&maint_cats_card);
+        maint_scroll.set_child(Some(&maint_root));
+        nav_stack.add_named(&maint_scroll, Some("maintenance"));
+
+        // =========================================================================
+        // 5. STARTUP & BACKGROUND SERVICES VIEW
+        // =========================================================================
+        let startup_scroll = scrolled_page();
+        let startup_root = page_container();
+
+        let startup_hdr_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        startup_hdr_card.add_css_class("oma-card");
+        let sh_txt = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        sh_txt.set_hexpand(true);
+        let sh_title = gtk4::Label::new(Some("Startup & Background Optimization"));
+        sh_title.set_halign(gtk4::Align::Start);
+        sh_title.add_css_class("oma-section-title");
+        let sh_sub = gtk4::Label::new(Some(
+            "Manage Omarchy Hyprland autostart (.lua/.conf) & XDG session launchers. System-critical services are shielded.",
+        ));
+        sh_sub.set_halign(gtk4::Align::Start);
+        sh_sub.add_css_class("oma-muted");
+        sh_txt.append(&sh_title);
+        sh_txt.append(&sh_sub);
+        let refresh_startup_btn = gtk4::Button::with_label("Refresh");
+        refresh_startup_btn.add_css_class("oma-btn-deep");
+        startup_hdr_card.append(&sh_txt);
+        startup_hdr_card.append(&refresh_startup_btn);
+        startup_root.append(&startup_hdr_card);
+
+        let startup_apps_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        startup_apps_card.add_css_class("oma-card");
+        let sa_title = gtk4::Label::new(Some("Session Startup Applications"));
+        sa_title.set_halign(gtk4::Align::Start);
+        sa_title.add_css_class("oma-card-title");
+        let startup_entries_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        startup_apps_card.append(&sa_title);
+        startup_apps_card.append(&startup_entries_box);
+        startup_root.append(&startup_apps_card);
+
+        let bg_services_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        bg_services_card.add_css_class("oma-card");
+        let bs_title =
+            gtk4::Label::new(Some("Active Background Services & Daemons (Sorted by RAM)"));
+        bs_title.set_halign(gtk4::Align::Start);
+        bs_title.add_css_class("oma-card-title");
+        let bg_services_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        bg_services_card.append(&bs_title);
+        bg_services_card.append(&bg_services_box);
+        startup_root.append(&bg_services_card);
+
+        startup_scroll.set_child(Some(&startup_root));
+        nav_stack.add_named(&startup_scroll, Some("startup"));
+
+        // =========================================================================
+        // 6. CLEANUP HISTORY & AUDIT LOG VIEW
+        // =========================================================================
+        let hist_scroll = scrolled_page();
+        let hist_root = page_container();
+
+        let hist_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        hist_card.add_css_class("oma-card");
+        let h_title = gtk4::Label::new(Some("Cleanup & Maintenance History"));
+        h_title.set_halign(gtk4::Align::Start);
+        h_title.add_css_class("oma-section-title");
+        let full_history_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        hist_card.append(&h_title);
+        hist_card.append(&full_history_box);
+        hist_root.append(&hist_card);
+
+        let audit_card = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        audit_card.add_css_class("oma-card");
+        let a_title = gtk4::Label::new(Some("Audit Log (~/.local/share/omacleaner/logs/omacleaner.log)"));
+        a_title.set_halign(gtk4::Align::Start);
+        a_title.add_css_class("oma-card-title");
+        let audit_log_lbl = gtk4::Label::new(Some("No audit events logged yet."));
+        audit_log_lbl.set_halign(gtk4::Align::Start);
+        audit_log_lbl.set_xalign(0.0);
+        audit_log_lbl.set_selectable(true);
+        audit_log_lbl.set_wrap(true);
+        audit_log_lbl.add_css_class("oma-mono");
+        audit_log_lbl.add_css_class("oma-muted");
+        audit_card.append(&a_title);
+        audit_card.append(&audit_log_lbl);
+        hist_root.append(&audit_card);
+
+        hist_scroll.set_child(Some(&hist_root));
+        nav_stack.add_named(&hist_scroll, Some("history"));
+
+        // Assemble Window Layout
+        split_box.append(&sidebar);
+        split_box.append(&nav_stack);
+
+        let main_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 0);
+        main_vbox.add_css_class("oma-root");
+        main_vbox.append(&header);
+        main_vbox.append(&progress_revealer);
+        main_vbox.append(&split_box);
+
+        toast_overlay.set_child(Some(&main_vbox));
+
+        let window = adw::ApplicationWindow::builder()
+            .application(app)
+            .title("OmaCleaner — Omarchy System Cleaner & Optimizer")
+            .default_width(1180)
+            .default_height(780)
+            .content(&toast_overlay)
+            .build();
+
+        // Select Dashboard row initially
+        if let Some(first_row) = nav_list.row_at_index(0) {
+            nav_list.select_row(Some(&first_row));
+        }
+
+        // Sidebar Navigation Wiring
+        {
+            let stack_ref = nav_stack.clone();
+            nav_list.connect_row_selected(move |_, row| {
+                if let Some(r) = row {
+                    let page = match r.index() {
+                        0 => "dashboard",
+                        1 => "cleanup",
+                        2 => "analyzer",
+                        3 => "maintenance",
+                        4 => "startup",
+                        5 => "history",
+                        _ => "dashboard",
+                    };
+                    stack_ref.set_visible_child_name(page);
+                }
+            });
+        }
+
+        // Helper navigation buttons on Dashboard
+        {
+            let nl = nav_list.clone();
+            open_analyzer_btn.connect_clicked(move |_| {
+                if let Some(r) = nl.row_at_index(2) {
+                    nl.select_row(Some(&r));
+                }
+            });
+        }
+        {
+            let nl = nav_list.clone();
+            open_maint_btn.connect_clicked(move |_| {
+                if let Some(r) = nl.row_at_index(3) {
+                    nl.select_row(Some(&r));
+                }
+            });
+        }
+        {
+            let nl = nav_list.clone();
+            open_hist_btn.connect_clicked(move |_| {
+                if let Some(r) = nl.row_at_index(5) {
+                    nl.select_row(Some(&r));
+                }
+            });
+        }
+
+        // Theme Switcher Wiring
+        {
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let css_c = css_provider.clone();
+            let gauge_c = recovery_gauge.clone();
+            let bar1_c = dash_storage_bar.clone();
+            let bar2_c = analyzer_bar.clone();
+            let pill_c = theme_pill.clone();
+            theme_dropdown.connect_selected_notify(move |dd| {
+                let idx = dd.selected() as usize;
+                let id = theme_ids.get(idx).copied().unwrap_or("auto");
+                {
+                    let mut cfg = cfg_c.borrow_mut();
+                    cfg.theme_preference = id.to_string();
+                    let _ = cfg.save(&paths_c);
+                }
+                let pal = ThemePalette::resolve(&paths_c, Some(id));
+                css_c.load_from_string(&generate_css(&pal));
+                gauge_c.set_palette(pal.clone());
+                bar1_c.set_palette(pal.clone());
+                bar2_c.set_palette(pal.clone());
+                pill_c.set_text(&format!("Theme: {}", pal.name));
+            });
+        }
+
+        // Reusable UI Refresh Helpers
+        let refresh_maintenance_ui: Rc<dyn Fn()> = {
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let badge_c = dash_maint_badge.clone();
+            let desc_c = dash_maint_desc.clone();
+            let unit_lbl = maint_unit_status_lbl.clone();
+            Rc::new(move || {
+                let sched = MaintenanceScheduler::new(paths_c.clone());
+                let st: MaintenanceStatus = sched.status(&cfg_c.borrow());
+                badge_c.set_text(if st.enabled {
+                    st.frequency.label()
+                } else {
+                    "Disabled"
+                });
+                badge_c.remove_css_class("oma-pill-safe");
+                badge_c.remove_css_class("oma-pill-muted");
+                badge_c.add_css_class(if st.enabled {
+                    "oma-pill-safe"
+                } else {
+                    "oma-pill-muted"
+                });
+                desc_c.set_text(&st.status_detail);
+                unit_lbl.set_text(&format!(
+                    "Timer Unit: {}  |  Status: {}",
+                    st.timer_unit_path.display(),
+                    st.status_detail
+                ));
+            })
+        };
+
+        let refresh_history_ui: Rc<dyn Fn()> = {
+            let paths_c = paths.clone();
+            let dash_box = dash_hist_box.clone();
+            let full_box = full_history_box.clone();
+            let log_lbl = audit_log_lbl.clone();
+            Rc::new(move || {
+                clear_box(&dash_box);
+                clear_box(&full_box);
+                let store = HistoryStore::new(paths_c.clone());
+                let entries: Vec<CleanupHistoryEntry> = store.load_entries();
+
+                if entries.is_empty() {
+                    let empty1 = gtk4::Label::new(Some("No cleanup operations recorded yet."));
+                    empty1.set_halign(gtk4::Align::Start);
+                    empty1.add_css_class("oma-muted");
+                    dash_box.append(&empty1);
+
+                    let empty2 = gtk4::Label::new(Some(
+                        "Run Quick Clean, Deep Clean, or a Dry-Run preview to populate audit history.",
+                    ));
+                    empty2.set_halign(gtk4::Align::Start);
+                    empty2.add_css_class("oma-muted");
+                    full_box.append(&empty2);
+                } else {
+                    for e in entries.iter().take(4) {
+                        let r = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                        let t = gtk4::Label::new(Some(&format!(
+                            "{} • {}",
+                            e.timestamp.format("%b %d %H:%M"),
+                            e.trigger
+                        )));
+                        t.set_halign(gtk4::Align::Start);
+                        t.set_hexpand(true);
+                        t.add_css_class("oma-muted");
+                        let b = gtk4::Label::new(Some(&format_bytes(e.total_bytes_freed)));
+                        b.add_css_class(if e.dry_run {
+                            "oma-pill-muted"
+                        } else {
+                            "oma-pill-safe"
+                        });
+                        r.append(&t);
+                        r.append(&b);
+                        dash_box.append(&r);
+                    }
+
+                    for e in entries.iter().take(40) {
+                        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+                        card.add_css_class("oma-row-item");
+                        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                        let title = gtk4::Label::new(Some(&format!(
+                            "{} — {}",
+                            e.trigger,
+                            e.timestamp.format("%Y-%m-%d %H:%M:%S UTC")
+                        )));
+                        title.set_halign(gtk4::Align::Start);
+                        title.set_hexpand(true);
+                        title.add_css_class("oma-card-title");
+                        let pill = gtk4::Label::new(Some(&format!(
+                            "{} ({} items)",
+                            format_bytes(e.total_bytes_freed),
+                            e.total_items_cleaned
+                        )));
+                        pill.add_css_class(if e.dry_run {
+                            "oma-pill-muted"
+                        } else {
+                            "oma-pill-safe"
+                        });
+                        top.append(&title);
+                        top.append(&pill);
+                        card.append(&top);
+
+                        let details: Vec<String> = e
+                            .categories
+                            .iter()
+                            .filter(|c| c.bytes_freed > 0 || c.status.starts_with("Failed"))
+                            .map(|c| {
+                                format!(
+                                    "{}: {} ({})",
+                                    c.category.title(),
+                                    format_bytes(c.bytes_freed),
+                                    c.status
+                                )
+                            })
+                            .collect();
+                        if !details.is_empty() {
+                            let sub = gtk4::Label::new(Some(&details.join("  •  ")));
+                            sub.set_wrap(true);
+                            sub.set_xalign(0.0);
+                            sub.add_css_class("oma-muted");
+                            card.append(&sub);
+                        }
+                        full_box.append(&card);
+                    }
+                }
+
+                let recent_logs = store.read_recent_logs(35);
+                if !recent_logs.is_empty() {
+                    log_lbl.set_text(&recent_logs.join("\n"));
+                }
+            })
+        };
+
+        // Trigger Background Clean Worker
+        let start_clean_worker: Rc<dyn Fn(BTreeSet<CategoryId>, bool, bool, String)> = {
+            let busy_c = is_busy.clone();
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let tx_c = tx.clone();
+            let rev_c = progress_revealer.clone();
+            let pbar_c = progress_bar.clone();
+            let plbl_c = progress_label.clone();
+            Rc::new(move |cats, dry_run, confirmed, trigger| {
+                if *busy_c.borrow() || cats.is_empty() {
+                    return;
+                }
+                *busy_c.borrow_mut() = true;
+                rev_c.set_reveal_child(true);
+                pbar_c.set_fraction(0.05);
+                plbl_c.set_text(&format!("Starting {trigger}..."));
+
+                let p_thread = paths_c.clone();
+                let c_thread = cfg_c.borrow().clone();
+                let tx_thread = tx_c.clone();
+
+                thread::spawn(move || {
+                    let engine = CleanupEngine::new(p_thread.clone());
+                    let tx_prog = tx_thread.clone();
+                    let report = engine.clean_selected(
+                        &cats,
+                        &c_thread,
+                        dry_run,
+                        confirmed,
+                        &trigger,
+                        move |ev| {
+                            if let CleanProgress::Cleaning {
+                                index,
+                                total,
+                                category,
+                            } = ev
+                            {
+                                let _ = tx_prog.send(WorkerMessage::CleanStep {
+                                    index,
+                                    total,
+                                    title: category.title().to_string(),
+                                    dry_run,
+                                });
+                            }
+                        },
+                    );
+                    let rescan = engine.scan_all(&c_thread, |_| {});
+                    let disk = DiskAnalyzer::new(p_thread).analyze(c_thread.large_file_threshold_mb);
+                    let _ = tx_thread.send(WorkerMessage::CleanFinished {
+                        report,
+                        rescan,
+                        disk,
+                    });
+                });
+            })
+        };
+
+        // Pre-Flight Preview & Safety Confirmation Modal
+        let open_clean_preview_modal: Rc<dyn Fn(BTreeSet<CategoryId>, String)> = {
+            let win_c = window.clone();
+            let scan_state = last_scan.clone();
+            let run_clean = start_clean_worker.clone();
+            Rc::new(move |cats: BTreeSet<CategoryId>, mode_title: String| {
+                let Some(scan) = scan_state.borrow().clone() else {
+                    return;
+                };
+
+                let chosen: Vec<&CategoryScanResult> = scan
+                    .categories
+                    .iter()
+                    .filter(|c| cats.contains(&c.category) && c.available && c.reclaimable_bytes > 0)
+                    .collect();
+
+                let total_bytes: u64 = chosen.iter().map(|c| c.reclaimable_bytes).sum();
+                let needs_confirm = chosen.iter().any(|c| c.requires_confirmation);
+                let needs_root = chosen.iter().any(|c| c.requires_root);
+
+                let dlg = gtk4::Window::builder()
+                    .transient_for(&win_c)
+                    .modal(true)
+                    .title(&format!("Confirm {mode_title}"))
+                    .default_width(660)
+                    .default_height(520)
+                    .build();
+
+                let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+                vbox.add_css_class("oma-root");
+                vbox.set_margin_top(20);
+                vbox.set_margin_bottom(20);
+                vbox.set_margin_start(22);
+                vbox.set_margin_end(22);
+
+                let hdr = gtk4::Label::new(Some(&format!(
+                    "{mode_title} — Recover {}",
+                    format_bytes(total_bytes)
+                )));
+                hdr.set_halign(gtk4::Align::Start);
+                hdr.add_css_class("oma-section-title");
+                vbox.append(&hdr);
+
+                let sub = gtk4::Label::new(Some(
+                    "Review the exact items that will be cleaned. Personal documents, browser passwords, and critical packages are untouched.",
+                ));
+                sub.set_wrap(true);
+                sub.set_xalign(0.0);
+                sub.add_css_class("oma-muted");
+                vbox.append(&sub);
+
+                if needs_root {
+                    let root_banner = gtk4::Label::new(Some(
+                        "Note: System categories (Pacman Cache / Journal / Orphans) will request Polkit authorization via pkexec.",
+                    ));
+                    root_banner.set_wrap(true);
+                    root_banner.set_xalign(0.0);
+                    root_banner.add_css_class("oma-pill-accent");
+                    vbox.append(&root_banner);
+                }
+
+                let list_scroll = gtk4::ScrolledWindow::builder()
+                    .vexpand(true)
+                    .hexpand(true)
+                    .build();
+                let items_vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+
+                if chosen.is_empty() {
+                    let nothing = gtk4::Label::new(Some(
+                        "Selected categories are already clean (0 B to recover).",
+                    ));
+                    nothing.add_css_class("oma-muted");
+                    items_vbox.append(&nothing);
+                } else {
+                    for cat_res in &chosen {
+                        let grp = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+                        grp.add_css_class("oma-row-item");
+                        let g_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+                        let g_title = gtk4::Label::new(Some(cat_res.category.title()));
+                        g_title.set_halign(gtk4::Align::Start);
+                        g_title.set_hexpand(true);
+                        g_title.add_css_class("oma-card-title");
+                        let g_sz = gtk4::Label::new(Some(&format_bytes(cat_res.reclaimable_bytes)));
+                        g_sz.add_css_class("oma-pill-safe");
+                        g_hdr.append(&g_title);
+                        g_hdr.append(&g_sz);
+                        grp.append(&g_hdr);
+
+                        for it in cat_res.items.iter().filter(|i| i.safe_to_clean).take(8) {
+                            let p_str = it
+                                .path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_else(|| it.label.clone());
+                            let line = gtk4::Label::new(Some(&format!(
+                                "• {}  ({})",
+                                p_str,
+                                format_bytes(it.size_bytes)
+                            )));
+                            line.set_halign(gtk4::Align::Start);
+                            line.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+                            line.add_css_class("oma-mono");
+                            line.add_css_class("oma-muted");
+                            grp.append(&line);
+                        }
+                        if cat_res.items.len() > 8 {
+                            let more = gtk4::Label::new(Some(&format!(
+                                "  + {} more item(s)...",
+                                cat_res.items.len() - 8
+                            )));
+                            more.set_halign(gtk4::Align::Start);
+                            more.add_css_class("oma-muted");
+                            grp.append(&more);
+                        }
+                        items_vbox.append(&grp);
+                    }
+                }
+                list_scroll.set_child(Some(&items_vbox));
+                vbox.append(&list_scroll);
+
+                let confirm_check = gtk4::CheckButton::with_label(
+                    "I confirm permanent removal of selected Trash / Orphaned Package items",
+                );
+                if needs_confirm {
+                    vbox.append(&confirm_check);
+                } else {
+                    confirm_check.set_active(true);
+                }
+
+                let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+                btn_row.set_halign(gtk4::Align::End);
+                let cancel_btn = gtk4::Button::with_label("Cancel");
+                cancel_btn.add_css_class("oma-btn-deep");
+                let dry_btn = gtk4::Button::with_label("Dry-Run Only");
+                dry_btn.add_css_class("oma-btn-deep");
+                let exec_btn = gtk4::Button::with_label("Confirm & Clean Now");
+                exec_btn.add_css_class("oma-btn-primary");
+                exec_btn.set_sensitive(!chosen.is_empty() && (!needs_confirm || confirm_check.is_active()));
+
+                if needs_confirm {
+                    let exec_ref = exec_btn.clone();
+                    let has_items = !chosen.is_empty();
+                    confirm_check.connect_toggled(move |cb| {
+                        exec_ref.set_sensitive(has_items && cb.is_active());
+                    });
+                }
+
+                {
+                    let d = dlg.clone();
+                    cancel_btn.connect_clicked(move |_| d.close());
+                }
+                {
+                    let d = dlg.clone();
+                    let rc = run_clean.clone();
+                    let cats_d = cats.clone();
+                    dry_btn.connect_clicked(move |_| {
+                        d.close();
+                        rc(cats_d.clone(), true, false, "Dry Run Preview".to_string());
+                    });
+                }
+                {
+                    let d = dlg.clone();
+                    let rc = run_clean.clone();
+                    let cats_e = cats.clone();
+                    let m_title = mode_title.clone();
+                    let cc = confirm_check.clone();
+                    exec_btn.connect_clicked(move |_| {
+                        let confirmed = cc.is_active();
+                        d.close();
+                        rc(cats_e.clone(), false, confirmed, m_title.clone());
+                    });
+                }
+
+                btn_row.append(&cancel_btn);
+                btn_row.append(&dry_btn);
+                btn_row.append(&exec_btn);
+                vbox.append(&btn_row);
+
+                dlg.set_child(Some(&vbox));
+                dlg.present();
+            })
+        };
+
+        // Trigger Full Scan + Disk Analysis Worker
+        let start_full_scan: Rc<dyn Fn()> = {
+            let busy_c = is_busy.clone();
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let tx_c = tx.clone();
+            let rev_c = progress_revealer.clone();
+            let pbar_c = progress_bar.clone();
+            let plbl_c = progress_label.clone();
+            Rc::new(move || {
+                if *busy_c.borrow() {
+                    return;
+                }
+                *busy_c.borrow_mut() = true;
+                rev_c.set_reveal_child(true);
+                pbar_c.set_fraction(0.05);
+                plbl_c.set_text("Scanning Omarchy caches, packages, logs & storage...");
+
+                let p_thread = paths_c.clone();
+                let c_thread = cfg_c.borrow().clone();
+                let tx_thread = tx_c.clone();
+
+                thread::spawn(move || {
+                    let engine = CleanupEngine::new(p_thread.clone());
+                    let tx_prog = tx_thread.clone();
+                    let scan = engine.scan_all(&c_thread, move |ev| {
+                        if let ScanProgress::Inspecting {
+                            index,
+                            total,
+                            category,
+                        } = ev
+                        {
+                            let _ = tx_prog.send(WorkerMessage::ScanStep {
+                                index,
+                                total,
+                                title: category.title().to_string(),
+                            });
+                        }
+                    });
+                    let disk = DiskAnalyzer::new(p_thread).analyze(c_thread.large_file_threshold_mb);
+                    let _ = tx_thread.send(WorkerMessage::ScanAndDiskFinished { scan, disk });
+                });
+            })
+        };
+
+        // Trigger Startup & Services Worker
+        let start_startup_refresh: Rc<dyn Fn()> = {
+            let paths_c = paths.clone();
+            let tx_c = tx.clone();
+            Rc::new(move || {
+                let p_thread = paths_c.clone();
+                let tx_thread = tx_c.clone();
+                thread::spawn(move || {
+                    let opt = StartupOptimizer::new(p_thread);
+                    let startup = opt.list_startup_entries();
+                    let services = opt.list_background_services();
+                    let _ = tx_thread.send(WorkerMessage::StartupLoaded { startup, services });
+                });
+            })
+        };
+
+        // Wire Scan / Quick Clean / Deep Clean / Smart Cleanup Buttons
+        {
+            let s = start_full_scan.clone();
+            header_scan_btn.connect_clicked(move |_| s());
+        }
+        {
+            let s = start_full_scan.clone();
+            dash_scan_btn.connect_clicked(move |_| s());
+        }
+        {
+            let modal = open_clean_preview_modal.clone();
+            let env_root = env_info.is_root || paths.is_sandboxed;
+            quick_clean_btn.connect_clicked(move |_| {
+                let mut cats = BTreeSet::new();
+                for &c in CategoryId::ALL {
+                    if c.is_quick_clean_default() && (!c.requires_root() || env_root) {
+                        cats.insert(c);
+                    }
+                }
+                modal(cats, "Quick Clean".to_string());
+            });
+        }
+        {
+            let modal = open_clean_preview_modal.clone();
+            deep_clean_btn.connect_clicked(move |_| {
+                let cats: BTreeSet<CategoryId> = CategoryId::ALL.iter().copied().collect();
+                modal(cats, "Deep Clean".to_string());
+            });
+        }
+        {
+            let cfg_c = config.clone();
+            let paths_c = paths.clone();
+            let scan_c = last_scan.clone();
+            let rebuild_cleanup_lbl = cleanup_selected_lbl.clone();
+            let cats_box = cleanup_categories_box.clone();
+            let win_c = window.clone();
+            select_safe_btn.connect_clicked(move |_| {
+                {
+                    let mut cfg = cfg_c.borrow_mut();
+                    cfg.selected_categories.clear();
+                    for &c in CategoryId::ALL {
+                        if c.is_quick_clean_default() {
+                            cfg.selected_categories.insert(c);
+                        }
+                    }
+                    let _ = cfg.save(&paths_c);
+                }
+                if let Some(scan) = scan_c.borrow().as_ref() {
+                    populate_cleanup_rows(
+                        &cats_box,
+                        scan,
+                        &cfg_c,
+                        &paths_c,
+                        &rebuild_cleanup_lbl,
+                        &win_c,
+                    );
+                }
+            });
+        }
+        {
+            let cfg_c = config.clone();
+            let run_clean = start_clean_worker.clone();
+            dry_run_selected_btn.connect_clicked(move |_| {
+                let cats = cfg_c.borrow().selected_categories.clone();
+                run_clean(cats, true, false, "Dry Run Selected".to_string());
+            });
+        }
+        {
+            let cfg_c = config.clone();
+            let modal = open_clean_preview_modal.clone();
+            clean_selected_btn.connect_clicked(move |_| {
+                let cats = cfg_c.borrow().selected_categories.clone();
+                modal(cats, "Custom Clean".to_string());
+            });
+        }
+
+        // Wire Disk Analyzer Rescan & Threshold Selector
+        {
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let tx_c = tx.clone();
+            let dd_c = threshold_dropdown.clone();
+            let trigger_disk = Rc::new(move || {
+                let idx = dd_c.selected() as usize;
+                let mb = threshold_values.get(idx).copied().unwrap_or(100);
+                {
+                    let mut cfg = cfg_c.borrow_mut();
+                    cfg.large_file_threshold_mb = mb;
+                    let _ = cfg.save(&paths_c);
+                }
+                let p_t = paths_c.clone();
+                let tx_t = tx_c.clone();
+                thread::spawn(move || {
+                    let report = DiskAnalyzer::new(p_t).analyze(mb);
+                    let _ = tx_t.send(WorkerMessage::DiskOnlyFinished(report));
+                });
+            });
+            let td1 = trigger_disk.clone();
+            rescan_disk_btn.connect_clicked(move |_| td1());
+            let td2 = trigger_disk;
+            threshold_dropdown.connect_selected_notify(move |_| td2());
+        }
+
+        // Wire Automatic Maintenance Save & Run Now
+        {
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let sw_en = auto_enable_switch.clone();
+            let dd_freq = freq_dropdown.clone();
+            let sp_keep = keep_spin.clone();
+            let sp_j = j_spin.clone();
+            let sp_tmp = tmp_spin.clone();
+            let cat_sw_list = auto_cat_switches.clone();
+            let refresh_m = refresh_maintenance_ui.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan = start_full_scan.clone();
+
+            save_schedule_btn.connect_clicked(move |_| {
+                let res = {
+                    let mut cfg = cfg_c.borrow_mut();
+                    cfg.auto_maintenance_enabled = sw_en.is_active();
+                    cfg.schedule_frequency = match dd_freq.selected() {
+                        0 => ScheduleFrequency::Daily,
+                        2 => ScheduleFrequency::Monthly,
+                        _ => ScheduleFrequency::Weekly,
+                    };
+                    cfg.pacman_keep_versions = sp_keep.value() as usize;
+                    cfg.journal_max_size_mb = sp_j.value() as u64;
+                    cfg.temp_file_min_age_hours = sp_tmp.value() as u64;
+                    cfg.auto_clean_categories.clear();
+                    for (cat, sw) in &cat_sw_list {
+                        if sw.is_active() {
+                            cfg.auto_clean_categories.insert(*cat);
+                        }
+                    }
+                    MaintenanceScheduler::new(paths_c.clone()).apply_schedule(&mut cfg)
+                };
+                refresh_m();
+                match res {
+                    Ok(st) => {
+                        toast_c.add_toast(adw::Toast::new(&format!(
+                            "Saved maintenance schedule ({})",
+                            if st.enabled {
+                                st.frequency.label()
+                            } else {
+                                "Disabled"
+                            }
+                        )));
+                        rescan();
+                    }
+                    Err(e) => {
+                        toast_c.add_toast(adw::Toast::new(&format!("Failed saving schedule: {e}")));
+                    }
+                }
+            });
+        }
+        {
+            let cfg_c = config.clone();
+            let run_clean = start_clean_worker.clone();
+            let env_root = env_info.is_root || paths.is_sandboxed;
+            run_maint_now_btn.connect_clicked(move |_| {
+                let cats: BTreeSet<CategoryId> = cfg_c
+                    .borrow()
+                    .auto_clean_categories
+                    .iter()
+                    .copied()
+                    .filter(|c| c.is_allowed_in_auto_maintenance() && (!c.requires_root() || env_root))
+                    .collect();
+                run_clean(cats, false, false, "Manual Safe Maintenance".to_string());
+            });
+        }
+
+        // Wire Startup Refresh
+        {
+            let sr = start_startup_refresh.clone();
+            refresh_startup_btn.connect_clicked(move |_| sr());
+        }
+
+        // Poll Worker Channel cleanly on GLib MainContext
+        {
+            let busy_c = is_busy.clone();
+            let rev_c = progress_revealer.clone();
+            let pbar_c = progress_bar.clone();
+            let plbl_c = progress_label.clone();
+            let scan_store = last_scan.clone();
+            let disk_store = last_disk.clone();
+            let cfg_c = config.clone();
+            let paths_c = paths.clone();
+            let gauge_c = recovery_gauge.clone();
+            let hero_hl = hero_storage_headline.clone();
+            let hero_sub = hero_storage_sub.clone();
+            let bar_dash = dash_storage_bar.clone();
+            let rec_box = rec_list_box.clone();
+            let slices_dash = dash_slices_box.clone();
+            let cleanup_box = cleanup_categories_box.clone();
+            let cleanup_lbl = cleanup_selected_lbl.clone();
+            let win_c = window.clone();
+            let modal_c = open_clean_preview_modal.clone();
+            let nl_c = nav_list.clone();
+
+            let bar_an = analyzer_bar.clone();
+            let an_sum = analyzer_summary_lbl.clone();
+            let leg_an = analyzer_legend_box.clone();
+            let dirs_an = largest_dirs_box.clone();
+            let files_an = largest_files_box.clone();
+
+            let startup_box = startup_entries_box.clone();
+            let svc_box = bg_services_box.clone();
+            let refresh_startup_cb = start_startup_refresh.clone();
+
+            let refresh_hist = refresh_history_ui.clone();
+            let refresh_maint = refresh_maintenance_ui.clone();
+            let toast_c = toast_overlay.clone();
+
+            glib::timeout_add_local(std::time::Duration::from_millis(35), move || {
+                while let Ok(msg) = rx.try_recv() {
+                    match msg {
+                        WorkerMessage::ScanStep {
+                            index,
+                            total,
+                            title,
+                        } => {
+                            let frac = (index as f64 / total.max(1) as f64).clamp(0.05, 0.95);
+                            pbar_c.set_fraction(frac);
+                            plbl_c.set_text(&format!("Scanning ({index}/{total}): {title}..."));
+                        }
+                        WorkerMessage::ScanAndDiskFinished { scan, disk } => {
+                            *busy_c.borrow_mut() = false;
+                            pbar_c.set_fraction(1.0);
+                            rev_c.set_reveal_child(false);
+
+                            update_dashboard_and_cleanup(
+                                &scan,
+                                &disk,
+                                &cfg_c,
+                                &paths_c,
+                                &gauge_c,
+                                &hero_hl,
+                                &hero_sub,
+                                &bar_dash,
+                                &rec_box,
+                                &slices_dash,
+                                &cleanup_box,
+                                &cleanup_lbl,
+                                &win_c,
+                                &modal_c,
+                                &nl_c,
+                            );
+                            populate_disk_analyzer(
+                                &disk,
+                                &bar_an,
+                                &an_sum,
+                                &leg_an,
+                                &dirs_an,
+                                &files_an,
+                            );
+                            *scan_store.borrow_mut() = Some(scan);
+                            *disk_store.borrow_mut() = Some(disk);
+                            refresh_maint();
+                            refresh_hist();
+                        }
+                        WorkerMessage::DiskOnlyFinished(disk) => {
+                            populate_disk_analyzer(
+                                &disk,
+                                &bar_an,
+                                &an_sum,
+                                &leg_an,
+                                &dirs_an,
+                                &files_an,
+                            );
+                            *disk_store.borrow_mut() = Some(disk);
+                        }
+                        WorkerMessage::CleanStep {
+                            index,
+                            total,
+                            title,
+                            dry_run,
+                        } => {
+                            let frac = (index as f64 / total.max(1) as f64).clamp(0.08, 0.95);
+                            pbar_c.set_fraction(frac);
+                            plbl_c.set_text(&format!(
+                                "{} ({index}/{total}): {title}...",
+                                if dry_run { "Simulating" } else { "Cleaning" }
+                            ));
+                        }
+                        WorkerMessage::CleanFinished {
+                            report,
+                            rescan,
+                            disk,
+                        } => {
+                            *busy_c.borrow_mut() = false;
+                            rev_c.set_reveal_child(false);
+
+                            let verb = if report.dry_run {
+                                "Dry-run verified"
+                            } else {
+                                "Recovered"
+                            };
+                            toast_c.add_toast(adw::Toast::new(&format!(
+                                "{} {} across {} item(s)",
+                                verb,
+                                format_bytes(report.total_bytes_freed),
+                                report.total_items_cleaned
+                            )));
+
+                            update_dashboard_and_cleanup(
+                                &rescan,
+                                &disk,
+                                &cfg_c,
+                                &paths_c,
+                                &gauge_c,
+                                &hero_hl,
+                                &hero_sub,
+                                &bar_dash,
+                                &rec_box,
+                                &slices_dash,
+                                &cleanup_box,
+                                &cleanup_lbl,
+                                &win_c,
+                                &modal_c,
+                                &nl_c,
+                            );
+                            populate_disk_analyzer(
+                                &disk,
+                                &bar_an,
+                                &an_sum,
+                                &leg_an,
+                                &dirs_an,
+                                &files_an,
+                            );
+                            *scan_store.borrow_mut() = Some(rescan);
+                            *disk_store.borrow_mut() = Some(disk);
+                            refresh_hist();
+                        }
+                        WorkerMessage::StartupLoaded { startup, services } => {
+                            populate_startup_and_services(
+                                &startup_box,
+                                &svc_box,
+                                &startup,
+                                &services,
+                                &paths_c,
+                                &toast_c,
+                                &refresh_startup_cb,
+                            );
+                        }
+                    }
+                }
+                glib::ControlFlow::Continue
+            });
+        }
+
+        // Kick off initial non-blocking system scan + startup load
+        refresh_maintenance_ui();
+        refresh_history_ui();
+        start_full_scan();
+        start_startup_refresh();
+
+        Rc::new(Self { window, nav_list })
+    }
+
+    pub fn select_page(&self, idx: i32) {
+        if let Some(row) = self.nav_list.row_at_index(idx) {
+            self.nav_list.select_row(Some(&row));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_dashboard_and_cleanup(
+    scan: &FullScanReport,
+    disk: &DiskAnalysisReport,
+    config: &Rc<RefCell<AppConfig>>,
+    paths: &SystemPaths,
+    gauge: &SpaceRecoveryGauge,
+    hero_hl: &gtk4::Label,
+    hero_sub: &gtk4::Label,
+    dash_bar: &SegmentedStorageBar,
+    rec_box: &gtk4::Box,
+    dash_slices_box: &gtk4::Box,
+    cleanup_box: &gtk4::Box,
+    cleanup_lbl: &gtk4::Label,
+    window: &adw::ApplicationWindow,
+    open_modal: &Rc<dyn Fn(BTreeSet<CategoryId>, String)>,
+    nav_list: &gtk4::ListBox,
+) {
+    gauge.update_metrics(
+        scan.total_reclaimable_bytes,
+        scan.quick_clean_bytes,
+        disk.used_bytes,
+        disk.total_bytes,
+        "RECOVERABLE",
+    );
+
+    hero_hl.set_text(&format!(
+        "{} used of {}  •  {} free",
+        format_bytes(disk.used_bytes),
+        format_bytes(disk.total_bytes),
+        format_bytes(disk.available_bytes)
+    ));
+    hero_sub.set_text(&format!(
+        "Quick Clean: {} safe now   |   Deep Clean: {} total across {} categories ({} ms scan)",
+        format_bytes(scan.quick_clean_bytes),
+        format_bytes(scan.total_reclaimable_bytes),
+        scan.categories
+            .iter()
+            .filter(|c| c.reclaimable_bytes > 0)
+            .count(),
+        scan.duration_ms
+    ));
+    dash_bar.set_data(disk.used_percent() / 100.0, disk.categories.clone());
+
+    // Populate Recommendations
+    clear_box(rec_box);
+    let recs = RecommendationEngine::generate(scan, Some(disk), &config.borrow());
+    if recs.is_empty() {
+        let clean_lbl = gtk4::Label::new(Some(
+            "Your system caches and logs are lean — no immediate cleanup actions needed.",
+        ));
+        clean_lbl.set_wrap(true);
+        clean_lbl.set_xalign(0.0);
+        clean_lbl.add_css_class("oma-muted");
+        rec_box.append(&clean_lbl);
+    } else {
+        for rec in recs.into_iter().take(4) {
+            let r_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            r_card.add_css_class("oma-row-item");
+
+            let txt_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+            txt_col.set_hexpand(true);
+            let hl = gtk4::Label::new(Some(&rec.headline));
+            hl.set_wrap(true);
+            hl.set_xalign(0.0);
+            hl.add_css_class("oma-card-title");
+            let ex = gtk4::Label::new(Some(&rec.explanation));
+            ex.set_wrap(true);
+            ex.set_xalign(0.0);
+            ex.add_css_class("oma-muted");
+            txt_col.append(&hl);
+            txt_col.append(&ex);
+
+            let act_btn = gtk4::Button::with_label(&rec.action_label);
+            act_btn.set_valign(gtk4::Align::Center);
+            act_btn.add_css_class("oma-btn-deep");
+
+            let modal_ref = open_modal.clone();
+            let nl_ref = nav_list.clone();
+            let rel_cat = rec.related_category;
+            act_btn.connect_clicked(move |_| {
+                if let Some(cat) = rel_cat {
+                    let mut set = BTreeSet::new();
+                    set.insert(cat);
+                    modal_ref(set, format!("Clean {}", cat.title()));
+                } else if let Some(r) = nl_ref.row_at_index(3) {
+                    nl_ref.select_row(Some(&r));
+                }
+            });
+
+            r_card.append(&txt_col);
+            r_card.append(&act_btn);
+            rec_box.append(&r_card);
+        }
+    }
+
+    // Populate Dashboard Storage Snapshot
+    clear_box(dash_slices_box);
+    for sl in disk.categories.iter().take(5) {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let name = gtk4::Label::new(Some(&sl.name));
+        name.set_halign(gtk4::Align::Start);
+        name.set_hexpand(true);
+        let sz = gtk4::Label::new(Some(&format!(
+            "{} ({:.1}%)",
+            format_bytes(sl.bytes),
+            sl.share_percent
+        )));
+        sz.add_css_class("oma-mono");
+        sz.add_css_class("oma-muted");
+        row.append(&name);
+        row.append(&sz);
+        dash_slices_box.append(&row);
+    }
+
+    populate_cleanup_rows(cleanup_box, scan, config, paths, cleanup_lbl, window);
+}
+
+fn populate_cleanup_rows(
+    container: &gtk4::Box,
+    scan: &FullScanReport,
+    config: &Rc<RefCell<AppConfig>>,
+    paths: &SystemPaths,
+    summary_lbl: &gtk4::Label,
+    window: &adw::ApplicationWindow,
+) {
+    clear_box(container);
+
+    let update_summary = {
+        let scan_c = scan.clone();
+        let cfg_c = config.clone();
+        let lbl_c = summary_lbl.clone();
+        Rc::new(move || {
+            let sel = &cfg_c.borrow().selected_categories;
+            let bytes: u64 = scan_c
+                .categories
+                .iter()
+                .filter(|c| sel.contains(&c.category) && c.available && c.blocked_reason.is_none())
+                .map(|c| c.reclaimable_bytes)
+                .sum();
+            lbl_c.set_text(&format!(
+                "{} categories selected  •  {} potential space recovery",
+                sel.len(),
+                format_bytes(bytes)
+            ));
+        })
+    };
+    update_summary();
+
+    for cat_res in &scan.categories {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        row.add_css_class("oma-row-item");
+
+        let check = gtk4::CheckButton::new();
+        check.set_valign(gtk4::Align::Center);
+        check.set_sensitive(cat_res.available && cat_res.blocked_reason.is_none());
+        check.set_active(
+            cat_res.available
+                && config
+                    .borrow()
+                    .selected_categories
+                    .contains(&cat_res.category),
+        );
+
+        {
+            let cfg_c = config.clone();
+            let p_c = paths.clone();
+            let cat_id = cat_res.category;
+            let upd = update_summary.clone();
+            check.connect_toggled(move |cb| {
+                {
+                    let mut cfg = cfg_c.borrow_mut();
+                    if cb.is_active() {
+                        cfg.selected_categories.insert(cat_id);
+                    } else {
+                        cfg.selected_categories.remove(&cat_id);
+                    }
+                    let _ = cfg.save(&p_c);
+                }
+                upd();
+            });
+        }
+
+        let icon = gtk4::Image::from_icon_name(cat_res.category.icon_name());
+        icon.set_pixel_size(20);
+
+        let text_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        text_col.set_hexpand(true);
+
+        let title_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let t_lbl = gtk4::Label::new(Some(cat_res.category.title()));
+        t_lbl.add_css_class("oma-card-title");
+        title_row.append(&t_lbl);
+
+        let risk_pill = gtk4::Label::new(Some(cat_res.category.risk_level().label()));
+        risk_pill.add_css_class(match cat_res.category.risk_level() {
+            RiskLevel::Safe => "oma-pill-safe",
+            RiskLevel::Low => "oma-pill-accent",
+            RiskLevel::ConfirmationRequired => "oma-pill-warn",
+        });
+        title_row.append(&risk_pill);
+
+        if cat_res.requires_root {
+            let root_pill = gtk4::Label::new(Some("Polkit / Root"));
+            root_pill.add_css_class("oma-pill-muted");
+            title_row.append(&root_pill);
+        }
+
+        let sub_lbl = gtk4::Label::new(Some(&format!(
+            "{} — {}",
+            cat_res.category.subtitle(),
+            cat_res
+                .blocked_reason
+                .as_deref()
+                .unwrap_or(&cat_res.status_note)
+        )));
+        sub_lbl.set_wrap(true);
+        sub_lbl.set_xalign(0.0);
+        sub_lbl.add_css_class("oma-muted");
+
+        text_col.append(&title_row);
+        text_col.append(&sub_lbl);
+
+        let size_lbl = gtk4::Label::new(Some(&if !cat_res.available {
+            "Not Installed".to_string()
+        } else {
+            format_bytes(cat_res.reclaimable_bytes)
+        }));
+        size_lbl.add_css_class("oma-mono");
+        size_lbl.add_css_class(if cat_res.reclaimable_bytes > 0 {
+            "oma-pill-accent"
+        } else {
+            "oma-pill-muted"
+        });
+        size_lbl.set_valign(gtk4::Align::Center);
+
+        let inspect_btn = gtk4::Button::with_label("Inspect");
+        inspect_btn.set_valign(gtk4::Align::Center);
+        inspect_btn.add_css_class("flat");
+        inspect_btn.set_sensitive(!cat_res.items.is_empty());
+        {
+            let win_c = window.clone();
+            let res_clone = cat_res.clone();
+            inspect_btn.connect_clicked(move |_| {
+                show_category_items_modal(&win_c, &res_clone);
+            });
+        }
+
+        row.append(&check);
+        row.append(&icon);
+        row.append(&text_col);
+        row.append(&size_lbl);
+        row.append(&inspect_btn);
+        container.append(&row);
+    }
+}
+
+fn show_category_items_modal(parent: &adw::ApplicationWindow, res: &CategoryScanResult) {
+    let dlg = gtk4::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title(&format!(
+            "{} — {} ({} items)",
+            res.category.title(),
+            format_bytes(res.reclaimable_bytes),
+            res.items.len()
+        ))
+        .default_width(680)
+        .default_height(460)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    vbox.add_css_class("oma-root");
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(20);
+    vbox.set_margin_end(20);
+
+    let title = gtk4::Label::new(Some(&format!(
+        "{} — Detailed File & Package Manifest",
+        res.category.title()
+    )));
+    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("oma-section-title");
+    vbox.append(&title);
+
+    let scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+
+    for item in &res.items {
+        let r = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        r.add_css_class("oma-row-item");
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let l = gtk4::Label::new(Some(&item.label));
+        l.set_halign(gtk4::Align::Start);
+        l.set_hexpand(true);
+        l.add_css_class("oma-card-title");
+        let sz = gtk4::Label::new(Some(&format_bytes(item.size_bytes)));
+        sz.add_css_class("oma-mono");
+        sz.add_css_class(if item.safe_to_clean {
+            "oma-pill-safe"
+        } else {
+            "oma-pill-warn"
+        });
+        top.append(&l);
+        top.append(&sz);
+        r.append(&top);
+
+        let path_txt = item
+            .path
+            .as_ref()
+            .map(|p| format!("{} — {}", p.display(), item.detail))
+            .unwrap_or_else(|| item.detail.clone());
+        let sub = gtk4::Label::new(Some(&path_txt));
+        sub.set_wrap(true);
+        sub.set_xalign(0.0);
+        sub.add_css_class("oma-mono");
+        sub.add_css_class("oma-muted");
+        r.append(&sub);
+        list_box.append(&r);
+    }
+
+    scroll.set_child(Some(&list_box));
+    vbox.append(&scroll);
+
+    let close_btn = gtk4::Button::with_label("Close");
+    close_btn.set_halign(gtk4::Align::End);
+    close_btn.add_css_class("oma-btn-deep");
+    let d_ref = dlg.clone();
+    close_btn.connect_clicked(move |_| d_ref.close());
+    vbox.append(&close_btn);
+
+    dlg.set_child(Some(&vbox));
+    dlg.present();
+}
+
+fn populate_disk_analyzer(
+    disk: &DiskAnalysisReport,
+    bar: &SegmentedStorageBar,
+    summary_lbl: &gtk4::Label,
+    legend_flow: &gtk4::FlowBox,
+    dirs_box: &gtk4::Box,
+    files_box: &gtk4::Box,
+) {
+    bar.set_data(disk.used_percent() / 100.0, disk.categories.clone());
+    summary_lbl.set_text(&format!(
+        "Mount {}  •  Capacity: {}  •  Used: {} ({:.1}%)  •  Available: {}  •  Scanned in {} ms",
+        disk.mount_target.display(),
+        format_bytes(disk.total_bytes),
+        format_bytes(disk.used_bytes),
+        disk.used_percent(),
+        format_bytes(disk.available_bytes),
+        disk.scan_duration_ms
+    ));
+
+    while let Some(child) = legend_flow.first_child() {
+        legend_flow.remove(&child);
+    }
+    for sl in &disk.categories {
+        let chip = gtk4::Box::new(gtk4::Orientation::Horizontal, 6);
+        chip.add_css_class("oma-card-elevated");
+        let lbl = gtk4::Label::new(Some(&format!(
+            "{}: {} ({:.1}%)",
+            sl.name,
+            format_bytes(sl.bytes),
+            sl.share_percent
+        )));
+        lbl.add_css_class("oma-mono");
+        chip.append(&lbl);
+        legend_flow.insert(&chip, -1);
+    }
+
+    clear_box(dirs_box);
+    if disk.largest_directories.is_empty() {
+        let none = gtk4::Label::new(Some("No directories analyzed yet."));
+        none.add_css_class("oma-muted");
+        dirs_box.append(&none);
+    } else {
+        let top_max = disk
+            .largest_directories
+            .first()
+            .map(|d| d.bytes.max(1))
+            .unwrap_or(1) as f64;
+        for dir in &disk.largest_directories {
+            let card = gtk4::Box::new(gtk4::Orientation::Vertical, 5);
+            card.add_css_class("oma-row-item");
+            let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let name = gtk4::Label::new(Some(&dir.path.display().to_string()));
+            name.set_halign(gtk4::Align::Start);
+            name.set_hexpand(true);
+            name.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            name.add_css_class("oma-mono");
+            let sz = gtk4::Label::new(Some(&format_bytes(dir.bytes)));
+            sz.add_css_class("oma-pill-accent");
+            top.append(&name);
+            top.append(&sz);
+
+            let bar_p = gtk4::ProgressBar::new();
+            bar_p.set_fraction((dir.bytes as f64 / top_max).clamp(0.03, 1.0));
+            card.append(&top);
+            card.append(&bar_p);
+            dirs_box.append(&card);
+        }
+    }
+
+    clear_box(files_box);
+    if disk.largest_files.is_empty() {
+        let none = gtk4::Label::new(Some(
+            "No unusually large files found above the selected threshold.",
+        ));
+        none.set_halign(gtk4::Align::Start);
+        none.add_css_class("oma-muted");
+        files_box.append(&none);
+    } else {
+        for f in disk.largest_files.iter().take(15) {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+            row.add_css_class("oma-row-item");
+
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            col.set_hexpand(true);
+            let fn_lbl = gtk4::Label::new(Some(&format!("{}  [{}]", f.name, f.category_hint)));
+            fn_lbl.set_halign(gtk4::Align::Start);
+            fn_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            fn_lbl.add_css_class("oma-card-title");
+            let p_lbl = gtk4::Label::new(Some(&f.path.display().to_string()));
+            p_lbl.set_halign(gtk4::Align::Start);
+            p_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            p_lbl.add_css_class("oma-mono");
+            p_lbl.add_css_class("oma-muted");
+            col.append(&fn_lbl);
+            col.append(&p_lbl);
+
+            let sz = gtk4::Label::new(Some(&format_bytes(f.bytes)));
+            sz.set_valign(gtk4::Align::Center);
+            sz.add_css_class("oma-pill-warn");
+
+            let open_btn = gtk4::Button::from_icon_name("folder-open-symbolic");
+            open_btn.set_valign(gtk4::Align::Center);
+            open_btn.set_tooltip_text(Some("Open containing folder in file manager"));
+            open_btn.add_css_class("flat");
+            let parent_dir: Option<PathBuf> = f.path.parent().map(|p| p.to_path_buf());
+            open_btn.connect_clicked(move |_| {
+                if let Some(dir) = &parent_dir {
+                    let uri = format!("file://{}", dir.display());
+                    let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
+                }
+            });
+
+            row.append(&col);
+            row.append(&sz);
+            row.append(&open_btn);
+            files_box.append(&row);
+        }
+    }
+}
+
+fn populate_startup_and_services(
+    startup_box: &gtk4::Box,
+    services_box: &gtk4::Box,
+    startup: &[StartupEntry],
+    services: &[BackgroundServiceInfo],
+    paths: &SystemPaths,
+    toast_overlay: &adw::ToastOverlay,
+    refresh_cb: &Rc<dyn Fn()>,
+) {
+    clear_box(startup_box);
+    if startup.is_empty() {
+        let empty = gtk4::Label::new(Some(
+            "No custom autostart entries found in ~/.config/hypr/autostart.{lua,conf} or ~/.config/autostart.",
+        ));
+        empty.set_wrap(true);
+        empty.set_xalign(0.0);
+        empty.add_css_class("oma-muted");
+        startup_box.append(&empty);
+    } else {
+        for item in startup {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.add_css_class("oma-row-item");
+
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+            col.set_hexpand(true);
+
+            let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let name = gtk4::Label::new(Some(&item.name));
+            name.add_css_class("oma-card-title");
+            let src_pill = gtk4::Label::new(Some(item.source.kind_badge()));
+            src_pill.add_css_class("oma-pill-muted");
+            hdr.append(&name);
+            hdr.append(&src_pill);
+
+            if item.is_system_critical {
+                let crit = gtk4::Label::new(Some("Protected Core"));
+                crit.add_css_class("oma-pill-accent");
+                hdr.append(&crit);
+            }
+
+            let cmd_lbl = gtk4::Label::new(Some(&item.command));
+            cmd_lbl.set_halign(gtk4::Align::Start);
+            cmd_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            cmd_lbl.add_css_class("oma-mono");
+            cmd_lbl.add_css_class("oma-muted");
+
+            col.append(&hdr);
+            col.append(&cmd_lbl);
+
+            if let Some(note) = &item.recommendation_note {
+                let n_lbl = gtk4::Label::new(Some(note));
+                n_lbl.set_halign(gtk4::Align::Start);
+                n_lbl.add_css_class("oma-muted");
+                col.append(&n_lbl);
+            }
+
+            row.append(&col);
+
+            if item.is_system_critical {
+                let lock_lbl = gtk4::Label::new(Some("Required"));
+                lock_lbl.set_valign(gtk4::Align::Center);
+                lock_lbl.add_css_class("oma-pill-safe");
+                row.append(&lock_lbl);
+            } else {
+                let sw = gtk4::Switch::builder()
+                    .valign(gtk4::Align::Center)
+                    .active(item.enabled)
+                    .build();
+                let p_c = paths.clone();
+                let entry_c = item.clone();
+                let toast_c = toast_overlay.clone();
+                let ref_c = refresh_cb.clone();
+                sw.connect_state_set(move |_, state| {
+                    let opt = StartupOptimizer::new(p_c.clone());
+                    match opt.set_startup_enabled(&entry_c, state) {
+                        Ok(()) => {
+                            toast_c.add_toast(adw::Toast::new(&format!(
+                                "{} '{}' at startup",
+                                if state { "Enabled" } else { "Disabled" },
+                                entry_c.name
+                            )));
+                            ref_c();
+                        }
+                        Err(e) => {
+                            toast_c.add_toast(adw::Toast::new(&format!("Failed: {e}")));
+                        }
+                    }
+                    glib::Propagation::Proceed
+                });
+                row.append(&sw);
+            }
+
+            startup_box.append(&row);
+        }
+    }
+
+    clear_box(services_box);
+    if services.is_empty() {
+        let empty = gtk4::Label::new(Some("No background service telemetry available."));
+        empty.add_css_class("oma-muted");
+        services_box.append(&empty);
+    } else {
+        for svc in services.iter().take(20) {
+            let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+            row.add_css_class("oma-row-item");
+
+            let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+            col.set_hexpand(true);
+            let name = gtk4::Label::new(Some(&svc.unit_name));
+            name.set_halign(gtk4::Align::Start);
+            name.add_css_class("oma-mono");
+            name.add_css_class("oma-card-title");
+            let desc = gtk4::Label::new(Some(&format!(
+                "{}  •  Scope: {}",
+                svc.description, svc.scope
+            )));
+            desc.set_halign(gtk4::Align::Start);
+            desc.set_ellipsize(gtk4::pango::EllipsizeMode::End);
+            desc.add_css_class("oma-muted");
+            col.append(&name);
+            col.append(&desc);
+
+            let ram_pill = gtk4::Label::new(Some(&if svc.memory_bytes > 0 {
+                format_bytes(svc.memory_bytes)
+            } else {
+                "Active".to_string()
+            }));
+            ram_pill.set_valign(gtk4::Align::Center);
+            ram_pill.add_css_class("oma-mono");
+            ram_pill.add_css_class("oma-pill-muted");
+
+            let role_pill = gtk4::Label::new(Some(if svc.is_system_critical {
+                "Core Protected"
+            } else {
+                "Optional"
+            }));
+            role_pill.set_valign(gtk4::Align::Center);
+            role_pill.add_css_class(if svc.is_system_critical {
+                "oma-pill-accent"
+            } else {
+                "oma-pill-safe"
+            });
+
+            row.append(&col);
+            row.append(&ram_pill);
+            row.append(&role_pill);
+            services_box.append(&row);
+        }
+    }
+}
+
+fn scrolled_page() -> gtk4::ScrolledWindow {
+    gtk4::ScrolledWindow::builder()
+        .hscrollbar_policy(gtk4::PolicyType::Never)
+        .vexpand(true)
+        .hexpand(true)
+        .build()
+}
+
+fn page_container() -> gtk4::Box {
+    let b = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
+    b.set_margin_top(22);
+    b.set_margin_bottom(26);
+    b.set_margin_start(26);
+    b.set_margin_end(26);
+    b
+}
+
+fn clear_box(b: &gtk4::Box) {
+    while let Some(child) = b.first_child() {
+        b.remove(&child);
+    }
+}
+
+/// Captures a crisp PNG render of the live GTK4 window for automated visual verification.
+pub fn save_window_png(window: &adw::ApplicationWindow, out_path: &std::path::Path) {
+    let paintable = gtk4::WidgetPaintable::new(Some(window));
+    let width = window.width().max(1180);
+    let height = window.height().max(780);
+    let snapshot = gtk4::Snapshot::new();
+    paintable.snapshot(&snapshot, width as f64, height as f64);
+    let Some(node) = snapshot.to_node() else {
+        return;
+    };
+    let renderer = gtk4::gsk::CairoRenderer::new();
+    if renderer.realize(None::<&gdk::Surface>).is_ok() {
+        let rect = gtk4::graphene::Rect::new(0.0, 0.0, width as f32, height as f32);
+        let texture = renderer.render_texture(&node, Some(&rect));
+        let _ = texture.save_to_png(out_path);
+        renderer.unrealize();
+    }
+}

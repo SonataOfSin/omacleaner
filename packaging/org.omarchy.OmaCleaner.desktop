@@ -1,0 +1,12 @@
+[Desktop Entry]
+Name=OmaCleaner
+GenericName=System Cleaner & Optimizer
+Comment=Free disk space, clean caches, analyze storage, and optimize Omarchy Linux safely
+Exec=omacleaner
+Icon=org.omarchy.OmaCleaner
+Terminal=false
+Type=Application
+Categories=System;Utility;Filesystem;
+Keywords=cleaner;cache;pacman;storage;disk;optimizer;omarchy;arch;maintenance;
+StartupNotify=true
+StartupWMClass=org.omarchy.OmaCleaner

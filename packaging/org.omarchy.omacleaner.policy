@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>OmaCleaner</vendor>
+  <vendor_url>https://github.com/SonataOfSin/omacleaner</vendor_url>
+
+  <action id="org.omarchy.omacleaner.privileged-maintenance">
+    <description>Run privileged Omarchy package cache or journal cleanup</description>
+    <message>Authentication is required to clean system-level package caches, journal logs, or orphaned packages.</message>
+    <icon_name>org.omarchy.OmaCleaner</icon_name>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin_keep</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
