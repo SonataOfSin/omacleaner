@@ -1,17 +1,18 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use omacleaner_core::{
-    format_bytes, AppConfig, CategoryId, CleanupEngine, DiskAnalyzer, EnvironmentInfo,
-    HistoryStore, MaintenanceScheduler, RecommendationEngine, ScheduleFrequency, StartupOptimizer,
-    SystemPaths,
+    format_bytes, AntivirusEngine, AppConfig, AvScanScope, CategoryId, CleanupEngine,
+    DiskAnalyzer, EnvironmentInfo, HistoryStore, MaintenanceScheduler, RecommendationEngine,
+    RecommendedAction, ScheduleFrequency, StartupOptimizer, SystemPaths,
 };
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 #[derive(Parser)]
 #[command(
     name = "omacleaner-cli",
     version,
-    about = "OmaCleaner — Safe System Cleaner, Storage Analyzer & Optimizer for Omarchy Linux"
+    about = "OmaCleaner — Safe System Cleaner, Storage Analyzer, Optimizer & Antivirus for Omarchy Linux"
 )]
 struct Cli {
     /// Emit machine-readable JSON output
@@ -50,6 +51,37 @@ enum Commands {
     Analyze,
     /// Generate intelligent cleanup recommendations from live system state
     Recommendations,
+    /// Run Antivirus & Security Shield scans, quarantine management, and permission hardening
+    #[command(alias = "av")]
+    Antivirus {
+        /// Run Quick Security Scan (Downloads, Desktop, /tmp, Omarchy hooks, /proc, SSH/GPG perms)
+        #[arg(long)]
+        quick: bool,
+        /// Run Full Home & Temp Security Scan
+        #[arg(long)]
+        full: bool,
+        /// Scan a custom file or directory path
+        #[arg(long)]
+        path: Option<PathBuf>,
+        /// Automatically isolate all file-based threats detected into the Quarantine Vault
+        #[arg(long)]
+        quarantine_all: bool,
+        /// Repair detected SSH, GPG, and hook file permission issues
+        #[arg(long)]
+        fix_permissions: bool,
+        /// List items currently isolated in the Quarantine Vault
+        #[arg(long)]
+        list_quarantine: bool,
+        /// Restore a quarantined file by ID back to its original path (with safe 0600 permissions)
+        #[arg(long)]
+        restore: Option<String>,
+        /// Permanently delete a quarantined item by ID
+        #[arg(long)]
+        delete_quarantine: Option<String>,
+        /// Update ClamAV definitions (freshclam) or verify built-in native signatures
+        #[arg(long)]
+        update_defs: bool,
+    },
     /// List startup applications and active background services
     Startup,
     /// Configure or view scheduled automatic maintenance (systemd --user timer)
@@ -105,7 +137,7 @@ fn main() -> Result<()> {
                     env.active_theme_name.as_deref().unwrap_or("Tokyo Night (Default)")
                 );
                 println!(
-                    "Detected CLI : pacman={} paccache={} yay={} paru={} flatpak={} journalctl={} systemctl={} pkexec={}",
+                    "Detected CLI : pacman={} paccache={} yay={} paru={} flatpak={} journalctl={} systemctl={} pkexec={} clamscan={} freshclam={}",
                     env.has_pacman,
                     env.has_paccache,
                     env.has_yay,
@@ -113,7 +145,9 @@ fn main() -> Result<()> {
                     env.has_flatpak,
                     env.has_journalctl,
                     env.has_systemctl,
-                    env.has_pkexec
+                    env.has_pkexec,
+                    env.has_clamscan,
+                    env.has_freshclam
                 );
                 println!("Auto-Clean   : {}", sched.status_detail);
             }
@@ -302,17 +336,192 @@ fn main() -> Result<()> {
         Commands::Recommendations => {
             let engine = CleanupEngine::new(paths.clone());
             let scan = engine.scan_all(&config, |_| {});
-            let disk = DiskAnalyzer::new(paths).analyze(config.large_file_threshold_mb);
-            let recs = RecommendationEngine::generate(&scan, Some(&disk), &config);
+            let disk = DiskAnalyzer::new(paths.clone()).analyze(config.large_file_threshold_mb);
+            let av_report = AntivirusEngine::new(paths).scan(AvScanScope::QuickScan, &config, |_| {});
+            let recs = RecommendationEngine::generate_with_security(
+                &scan,
+                Some(&disk),
+                Some(&av_report),
+                &config,
+            );
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&recs)?);
             } else if recs.is_empty() {
                 println!("Your Omarchy system is clean — no urgent recommendations.");
             } else {
-                println!("=== Intelligent Cleanup Recommendations ===");
+                println!("=== Intelligent Cleanup & Security Recommendations ===");
                 for r in &recs {
                     println!("* {}", r.headline);
                     println!("  {}", r.explanation);
+                }
+            }
+        }
+        Commands::Antivirus {
+            quick: _,
+            full,
+            path,
+            quarantine_all,
+            fix_permissions,
+            list_quarantine,
+            restore,
+            delete_quarantine,
+            update_defs,
+        } => {
+            let av = AntivirusEngine::new(paths);
+
+            if update_defs {
+                let msg = av.update_definitions()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "status": msg }))?);
+                } else {
+                    println!("{msg}");
+                }
+                return Ok(());
+            }
+
+            if let Some(id) = restore {
+                let restored_to = av.restore_quarantined(&id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "restored_id": id,
+                            "path": restored_to,
+                        }))?
+                    );
+                } else {
+                    println!("Restored quarantined item '{id}' to {} (mode 0600)", restored_to.display());
+                }
+                return Ok(());
+            }
+
+            if let Some(id) = delete_quarantine {
+                let freed = av.delete_quarantined(&id)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "deleted_id": id,
+                            "bytes_freed": freed,
+                        }))?
+                    );
+                } else {
+                    println!("Permanently deleted quarantined item '{id}' ({})", format_bytes(freed));
+                }
+                return Ok(());
+            }
+
+            if list_quarantine {
+                let records = av.list_quarantine();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&records)?);
+                } else if records.is_empty() {
+                    println!("Quarantine Vault is empty.");
+                } else {
+                    println!("=== Quarantine Vault ({}) ===", records.len());
+                    for r in &records {
+                        println!(
+                            "  {} | [{:<8}] {:<30} | {:>9} | {}",
+                            r.id,
+                            r.severity.label(),
+                            r.signature_name,
+                            format_bytes(r.size_bytes),
+                            r.original_path.display()
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
+            let scope = if let Some(custom_path) = path {
+                AvScanScope::CustomPath(custom_path)
+            } else if full {
+                AvScanScope::FullHomeScan
+            } else {
+                AvScanScope::QuickScan
+            };
+
+            let report = av.scan(scope, &config, |_| {});
+            let mut quarantined = Vec::new();
+            let mut fixed_perms = Vec::new();
+
+            if quarantine_all {
+                for f in &report.findings {
+                    if f.can_quarantine {
+                        if let Ok(rec) = av.quarantine_finding(f) {
+                            quarantined.push(rec);
+                        }
+                    }
+                }
+            }
+
+            if fix_permissions {
+                for f in &report.findings {
+                    if f.can_fix_permission {
+                        if let (Some(p), RecommendedAction::FixPermissions { target_mode }) =
+                            (&f.path, &f.recommended_action)
+                        {
+                            if let Ok(msg) = av.fix_permission(p, *target_mode) {
+                                fixed_perms.push(msg);
+                            }
+                        }
+                    }
+                }
+            }
+
+            if cli.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "report": report,
+                        "quarantined": quarantined,
+                        "fixed_permissions": fixed_perms,
+                    }))?
+                );
+            } else {
+                println!(
+                    "=== {} ({} ms) ===",
+                    report.scope_label, report.duration_ms
+                );
+                println!(
+                    "Security Score : {}/100  ({})",
+                    report.security_score, report.status_headline
+                );
+                println!(
+                    "Telemetry      : {} files ({}) | {} processes | ClamAV={}",
+                    report.files_scanned,
+                    format_bytes(report.bytes_scanned),
+                    report.processes_scanned,
+                    report.clamav_used
+                );
+                if report.findings.is_empty() {
+                    println!("No threats or permission vulnerabilities detected.");
+                } else {
+                    println!("\nFindings ({}):", report.findings.len());
+                    for f in &report.findings {
+                        let loc = f
+                            .path
+                            .as_ref()
+                            .map(|p| p.display().to_string())
+                            .unwrap_or_else(|| "Active Process".to_string());
+                        println!(
+                            "  [{:<8}] {:<30} | {} ({})",
+                            f.severity.label(),
+                            f.signature_name,
+                            loc,
+                            format_bytes(f.size_bytes)
+                        );
+                        println!("           {}", f.description);
+                    }
+                }
+                if !quarantined.is_empty() {
+                    println!("\nQuarantined {} threat(s) into Quarantine Vault.", quarantined.len());
+                }
+                if !fixed_perms.is_empty() {
+                    println!("\nPermission Repairs:");
+                    for m in &fixed_perms {
+                        println!("  * {m}");
+                    }
                 }
             }
         }

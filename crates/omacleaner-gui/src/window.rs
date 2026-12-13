@@ -6,11 +6,13 @@ use gtk4::glib;
 use gtk4::prelude::*;
 use libadwaita as adw;
 use omacleaner_core::{
-    format_bytes, AppConfig, BackgroundServiceInfo, CategoryId, CategoryScanResult,
-    CleanExecutionReport, CleanProgress, CleanupEngine, CleanupHistoryEntry, DiskAnalysisReport,
-    DiskAnalyzer, EnvironmentInfo, FullScanReport, HistoryStore, MaintenanceScheduler,
-    MaintenanceStatus, RecommendationEngine, RiskLevel, ScheduleFrequency, ScanProgress,
-    StartupEntry, StartupOptimizer, SystemPaths, ThemePalette,
+    format_bytes, AntivirusEngine, AppConfig, AvScanProgress, AvScanReport, AvScanScope,
+    BackgroundServiceInfo, CategoryId, CategoryScanResult, CleanExecutionReport, CleanProgress,
+    CleanupEngine, CleanupHistoryEntry, DiskAnalysisReport, DiskAnalyzer, EnvironmentInfo,
+    FullScanReport, HistoryStore, MaintenanceScheduler, MaintenanceStatus, QuarantineRecord,
+    RecommendationEngine, RecommendedAction, RiskLevel, ScheduleFrequency, ScanProgress,
+    StartupEntry, StartupOptimizer, SystemPaths, ThemePalette, ThreatCategory, ThreatFinding,
+    ThreatSeverity,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -30,6 +32,12 @@ enum WorkerMessage {
         disk: DiskAnalysisReport,
     },
     DiskOnlyFinished(DiskAnalysisReport),
+    AvScanStep {
+        index: usize,
+        total: usize,
+        area: String,
+    },
+    AvScanFinished(AvScanReport),
     CleanStep {
         index: usize,
         total: usize,
@@ -65,7 +73,9 @@ impl OmaCleanerApp {
 
         let last_scan: Rc<RefCell<Option<FullScanReport>>> = Rc::new(RefCell::new(None));
         let last_disk: Rc<RefCell<Option<DiskAnalysisReport>>> = Rc::new(RefCell::new(None));
+        let last_av: Rc<RefCell<Option<AvScanReport>>> = Rc::new(RefCell::new(None));
         let is_busy = Rc::new(RefCell::new(false));
+        let is_av_busy = Rc::new(RefCell::new(false));
 
         let (tx, rx) = mpsc::channel::<WorkerMessage>();
 
@@ -152,7 +162,7 @@ impl OmaCleanerApp {
         let brand_title = gtk4::Label::new(Some("OMACLEANER"));
         brand_title.set_halign(gtk4::Align::Start);
         brand_title.add_css_class("oma-brand-title");
-        let brand_sub = gtk4::Label::new(Some("SYSTEM OPTIMIZER"));
+        let brand_sub = gtk4::Label::new(Some("CLEANER & SECURITY"));
         brand_sub.set_halign(gtk4::Align::Start);
         brand_sub.add_css_class("oma-brand-sub");
         brand_box.append(&brand_title);
@@ -167,6 +177,7 @@ impl OmaCleanerApp {
         let nav_items = [
             ("dashboard", "utilities-system-monitor-symbolic", "Dashboard"),
             ("cleanup", "user-trash-symbolic", "Smart Cleanup"),
+            ("antivirus", "security-high-symbolic", "Antivirus & Security"),
             ("analyzer", "drive-harddisk-symbolic", "Disk Analyzer"),
             ("maintenance", "preferences-system-time-symbolic", "Auto Maintenance"),
             ("startup", "system-run-symbolic", "Startup & Services"),
@@ -306,6 +317,30 @@ impl OmaCleanerApp {
         // Right column: Auto Maintenance Status + Recent Cleanup History
         let dash_col_right = gtk4::Box::new(gtk4::Orientation::Vertical, 18);
 
+        let dash_av_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        dash_av_card.add_css_class("oma-card");
+        let dav_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let dav_title = gtk4::Label::new(Some("Antivirus & Security Shield"));
+        dav_title.set_halign(gtk4::Align::Start);
+        dav_title.set_hexpand(true);
+        dav_title.add_css_class("oma-card-title");
+        let dash_av_badge = gtk4::Label::new(Some("Scanning..."));
+        dash_av_badge.add_css_class("oma-pill-muted");
+        let open_av_btn = gtk4::Button::with_label("Open Shield →");
+        open_av_btn.add_css_class("flat");
+        dav_hdr.append(&dav_title);
+        dav_hdr.append(&dash_av_badge);
+        dav_hdr.append(&open_av_btn);
+        let dash_av_desc = gtk4::Label::new(Some(
+            "Running SHA-256 signature, heuristic payload & process inspection...",
+        ));
+        dash_av_desc.set_wrap(true);
+        dash_av_desc.set_xalign(0.0);
+        dash_av_desc.add_css_class("oma-muted");
+        dash_av_card.append(&dav_hdr);
+        dash_av_card.append(&dash_av_desc);
+        dash_col_right.append(&dash_av_card);
+
         let dash_maint_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         dash_maint_card.add_css_class("oma-card");
         let dm_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
@@ -387,6 +422,107 @@ impl OmaCleanerApp {
         cleanup_root.append(&cleanup_categories_box);
         cleanup_scroll.set_child(Some(&cleanup_root));
         nav_stack.add_named(&cleanup_scroll, Some("cleanup"));
+
+        // =========================================================================
+        // 3. ANTIVIRUS & SECURITY SHIELD VIEW
+        // =========================================================================
+        let av_scroll = scrolled_page();
+        let av_root = page_container();
+
+        let av_hero_card = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
+        av_hero_card.add_css_class("oma-hero-card");
+
+        let av_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let av_title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        av_title_col.set_hexpand(true);
+        let av_eyebrow = gtk4::Label::new(Some("OMARCHY REAL-TIME MALWARE, HEURISTIC & HARDENING SHIELD"));
+        av_eyebrow.set_halign(gtk4::Align::Start);
+        av_eyebrow.add_css_class("oma-eyebrow");
+        let av_title = gtk4::Label::new(Some("Antivirus & Security Shield"));
+        av_title.set_halign(gtk4::Align::Start);
+        av_title.add_css_class("oma-section-title");
+        let av_status_lbl = gtk4::Label::new(Some(
+            "Running initial Quick Security Scan (Downloads, /tmp, Omarchy hooks, /proc & SSH/GPG permissions)...",
+        ));
+        av_status_lbl.set_wrap(true);
+        av_status_lbl.set_xalign(0.0);
+        av_status_lbl.add_css_class("oma-muted");
+        av_title_col.append(&av_eyebrow);
+        av_title_col.append(&av_title);
+        av_title_col.append(&av_status_lbl);
+
+        let av_badges_col = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        av_badges_col.set_valign(gtk4::Align::Center);
+        let av_score_pill = gtk4::Label::new(Some("Scanning..."));
+        av_score_pill.set_halign(gtk4::Align::End);
+        av_score_pill.add_css_class("oma-pill-muted");
+        let av_engine_pill = gtk4::Label::new(Some(if env_info.has_clamscan {
+            "Engine: Native Rust + ClamAV"
+        } else {
+            "Engine: Native Rust SHA-256 + Heuristics"
+        }));
+        av_engine_pill.set_halign(gtk4::Align::End);
+        av_engine_pill.add_css_class("oma-pill-accent");
+        av_badges_col.append(&av_score_pill);
+        av_badges_col.append(&av_engine_pill);
+
+        av_top_row.append(&av_title_col);
+        av_top_row.append(&av_badges_col);
+        av_hero_card.append(&av_top_row);
+
+        let av_actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        let av_quick_btn = gtk4::Button::with_label("Quick Security Scan");
+        av_quick_btn.add_css_class("oma-btn-primary");
+        let av_full_btn = gtk4::Button::with_label("Full Home Scan");
+        av_full_btn.add_css_class("oma-btn-deep");
+        let av_custom_btn = gtk4::Button::with_label("Scan Folder...");
+        av_custom_btn.add_css_class("oma-btn-deep");
+        let av_quarantine_all_btn = gtk4::Button::with_label("Quarantine All Threats");
+        av_quarantine_all_btn.add_css_class("oma-btn-deep");
+        av_quarantine_all_btn.set_sensitive(false);
+        let av_fix_perms_btn = gtk4::Button::with_label("Repair Permissions");
+        av_fix_perms_btn.add_css_class("oma-btn-deep");
+        av_fix_perms_btn.set_sensitive(false);
+        let av_update_defs_btn = gtk4::Button::with_label("Update Signatures");
+        av_update_defs_btn.add_css_class("oma-btn-deep");
+
+        av_actions_row.append(&av_quick_btn);
+        av_actions_row.append(&av_full_btn);
+        av_actions_row.append(&av_custom_btn);
+        av_actions_row.append(&av_quarantine_all_btn);
+        av_actions_row.append(&av_fix_perms_btn);
+        av_actions_row.append(&av_update_defs_btn);
+        av_hero_card.append(&av_actions_row);
+        av_root.append(&av_hero_card);
+
+        let av_findings_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        av_findings_card.add_css_class("oma-card");
+        let avf_title = gtk4::Label::new(Some("Detected Threats & Security Audit Findings"));
+        avf_title.set_halign(gtk4::Align::Start);
+        avf_title.add_css_class("oma-card-title");
+        let av_findings_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        av_findings_card.append(&avf_title);
+        av_findings_card.append(&av_findings_box);
+        av_root.append(&av_findings_card);
+
+        let av_vault_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        av_vault_card.add_css_class("oma-card");
+        let avv_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let avv_title = gtk4::Label::new(Some("Quarantine Vault (~/.local/share/omacleaner/quarantine)"));
+        avv_title.set_halign(gtk4::Align::Start);
+        avv_title.set_hexpand(true);
+        avv_title.add_css_class("oma-card-title");
+        let av_vault_badge = gtk4::Label::new(Some("0 isolated"));
+        av_vault_badge.add_css_class("oma-pill-muted");
+        avv_hdr.append(&avv_title);
+        avv_hdr.append(&av_vault_badge);
+        let av_quarantine_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        av_vault_card.append(&avv_hdr);
+        av_vault_card.append(&av_quarantine_box);
+        av_root.append(&av_vault_card);
+
+        av_scroll.set_child(Some(&av_root));
+        nav_stack.add_named(&av_scroll, Some("antivirus"));
 
         // =========================================================================
         // 3. DISK ANALYZER VIEW
@@ -721,10 +857,11 @@ impl OmaCleanerApp {
                     let page = match r.index() {
                         0 => "dashboard",
                         1 => "cleanup",
-                        2 => "analyzer",
-                        3 => "maintenance",
-                        4 => "startup",
-                        5 => "history",
+                        2 => "antivirus",
+                        3 => "analyzer",
+                        4 => "maintenance",
+                        5 => "startup",
+                        6 => "history",
                         _ => "dashboard",
                     };
                     stack_ref.set_visible_child_name(page);
@@ -735,7 +872,7 @@ impl OmaCleanerApp {
         // Helper navigation buttons on Dashboard
         {
             let nl = nav_list.clone();
-            open_analyzer_btn.connect_clicked(move |_| {
+            open_av_btn.connect_clicked(move |_| {
                 if let Some(r) = nl.row_at_index(2) {
                     nl.select_row(Some(&r));
                 }
@@ -743,7 +880,7 @@ impl OmaCleanerApp {
         }
         {
             let nl = nav_list.clone();
-            open_maint_btn.connect_clicked(move |_| {
+            open_analyzer_btn.connect_clicked(move |_| {
                 if let Some(r) = nl.row_at_index(3) {
                     nl.select_row(Some(&r));
                 }
@@ -751,8 +888,16 @@ impl OmaCleanerApp {
         }
         {
             let nl = nav_list.clone();
+            open_maint_btn.connect_clicked(move |_| {
+                if let Some(r) = nl.row_at_index(4) {
+                    nl.select_row(Some(&r));
+                }
+            });
+        }
+        {
+            let nl = nav_list.clone();
             open_hist_btn.connect_clicked(move |_| {
-                if let Some(r) = nl.row_at_index(5) {
+                if let Some(r) = nl.row_at_index(6) {
                     nl.select_row(Some(&r));
                 }
             });
@@ -1219,6 +1364,148 @@ impl OmaCleanerApp {
             })
         };
 
+        // Trigger Antivirus & Security Scan Worker
+        let start_av_scan: Rc<dyn Fn(AvScanScope)> = {
+            let av_busy_c = is_av_busy.clone();
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let tx_c = tx.clone();
+            let lbl_c = av_status_lbl.clone();
+            let pill_c = av_score_pill.clone();
+            Rc::new(move |scope: AvScanScope| {
+                if *av_busy_c.borrow() {
+                    return;
+                }
+                *av_busy_c.borrow_mut() = true;
+                lbl_c.set_text(&format!("Running {}...", scope.label()));
+                pill_c.set_text("Scanning...");
+
+                let p_thread = paths_c.clone();
+                let c_thread = cfg_c.borrow().clone();
+                let tx_thread = tx_c.clone();
+
+                thread::spawn(move || {
+                    let engine = AntivirusEngine::new(p_thread);
+                    let tx_prog = tx_thread.clone();
+                    let report = engine.scan(scope, &c_thread, move |ev| {
+                        if let AvScanProgress::ScanningArea { index, total, area } = ev {
+                            let _ = tx_prog.send(WorkerMessage::AvScanStep { index, total, area });
+                        }
+                    });
+                    let _ = tx_thread.send(WorkerMessage::AvScanFinished(report));
+                });
+            })
+        };
+
+        let refresh_quarantine_ui: Rc<dyn Fn()> = {
+            let paths_c = paths.clone();
+            let q_box = av_quarantine_box.clone();
+            let q_badge = av_vault_badge.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_av = start_av_scan.clone();
+            Rc::new(move || {
+                let av = AntivirusEngine::new(paths_c.clone());
+                let records = av.list_quarantine();
+                populate_quarantine_vault(
+                    &q_box,
+                    &q_badge,
+                    &records,
+                    &paths_c,
+                    &toast_c,
+                    &rescan_av,
+                );
+            })
+        };
+
+        // Wire Antivirus & Security View Buttons
+        {
+            let s = start_av_scan.clone();
+            av_quick_btn.connect_clicked(move |_| s(AvScanScope::QuickScan));
+        }
+        {
+            let s = start_av_scan.clone();
+            av_full_btn.connect_clicked(move |_| s(AvScanScope::FullHomeScan));
+        }
+        {
+            let win_c = window.clone();
+            let s = start_av_scan.clone();
+            av_custom_btn.connect_clicked(move |_| {
+                let dlg = gtk4::FileDialog::builder()
+                    .title("Select Folder to Scan for Malware & Suspicious Scripts")
+                    .modal(true)
+                    .build();
+                let s_inner = s.clone();
+                dlg.select_folder(Some(&win_c), None::<&gio::Cancellable>, move |res| {
+                    if let Ok(file) = res {
+                        if let Some(folder) = file.path() {
+                            s_inner(AvScanScope::CustomPath(folder));
+                        }
+                    }
+                });
+            });
+        }
+        {
+            let paths_c = paths.clone();
+            let av_store = last_av.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_av = start_av_scan.clone();
+            av_quarantine_all_btn.connect_clicked(move |_| {
+                let Some(rep) = av_store.borrow().clone() else {
+                    return;
+                };
+                let av = AntivirusEngine::new(paths_c.clone());
+                let mut count = 0usize;
+                for f in &rep.findings {
+                    if f.can_quarantine && av.quarantine_finding(f).is_ok() {
+                        count += 1;
+                    }
+                }
+                toast_c.add_toast(adw::Toast::new(&format!(
+                    "Isolated {count} threat(s) into Quarantine Vault"
+                )));
+                rescan_av(AvScanScope::QuickScan);
+            });
+        }
+        {
+            let paths_c = paths.clone();
+            let av_store = last_av.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_av = start_av_scan.clone();
+            av_fix_perms_btn.connect_clicked(move |_| {
+                let Some(rep) = av_store.borrow().clone() else {
+                    return;
+                };
+                let av = AntivirusEngine::new(paths_c.clone());
+                let mut fixed = 0usize;
+                for f in &rep.findings {
+                    if f.can_fix_permission {
+                        if let (Some(p), RecommendedAction::FixPermissions { target_mode }) =
+                            (&f.path, &f.recommended_action)
+                        {
+                            if av.fix_permission(p, *target_mode).is_ok() {
+                                fixed += 1;
+                            }
+                        }
+                    }
+                }
+                toast_c.add_toast(adw::Toast::new(&format!(
+                    "Repaired permissions on {fixed} file/directory item(s)"
+                )));
+                rescan_av(AvScanScope::QuickScan);
+            });
+        }
+        {
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            av_update_defs_btn.connect_clicked(move |_| {
+                let av = AntivirusEngine::new(paths_c.clone());
+                match av.update_definitions() {
+                    Ok(msg) => toast_c.add_toast(adw::Toast::new(&msg)),
+                    Err(e) => toast_c.add_toast(adw::Toast::new(&format!("Update failed: {e}"))),
+                }
+            });
+        }
+
         // Wire Scan / Quick Clean / Deep Clean / Smart Cleanup Buttons
         {
             let s = start_full_scan.clone();
@@ -1400,11 +1687,13 @@ impl OmaCleanerApp {
         // Poll Worker Channel cleanly on GLib MainContext
         {
             let busy_c = is_busy.clone();
+            let av_busy_c = is_av_busy.clone();
             let rev_c = progress_revealer.clone();
             let pbar_c = progress_bar.clone();
             let plbl_c = progress_label.clone();
             let scan_store = last_scan.clone();
             let disk_store = last_disk.clone();
+            let av_store = last_av.clone();
             let cfg_c = config.clone();
             let paths_c = paths.clone();
             let gauge_c = recovery_gauge.clone();
@@ -1418,6 +1707,17 @@ impl OmaCleanerApp {
             let win_c = window.clone();
             let modal_c = open_clean_preview_modal.clone();
             let nl_c = nav_list.clone();
+
+            let dash_av_badge_c = dash_av_badge.clone();
+            let dash_av_desc_c = dash_av_desc.clone();
+            let av_status_c = av_status_lbl.clone();
+            let av_score_c = av_score_pill.clone();
+            let av_engine_c = av_engine_pill.clone();
+            let av_findings_c = av_findings_box.clone();
+            let av_q_all_c = av_quarantine_all_btn.clone();
+            let av_fix_p_c = av_fix_perms_btn.clone();
+            let rescan_av_cb = start_av_scan.clone();
+            let refresh_q_cb = refresh_quarantine_ui.clone();
 
             let bar_an = analyzer_bar.clone();
             let an_sum = analyzer_summary_lbl.clone();
@@ -1450,9 +1750,11 @@ impl OmaCleanerApp {
                             pbar_c.set_fraction(1.0);
                             rev_c.set_reveal_child(false);
 
+                            let av_ref = av_store.borrow().clone();
                             update_dashboard_and_cleanup(
                                 &scan,
                                 &disk,
+                                av_ref.as_ref(),
                                 &cfg_c,
                                 &paths_c,
                                 &gauge_c,
@@ -1491,6 +1793,54 @@ impl OmaCleanerApp {
                             );
                             *disk_store.borrow_mut() = Some(disk);
                         }
+                        WorkerMessage::AvScanStep { index, total, area } => {
+                            av_status_c.set_text(&format!("Scanning ({index}/{total}): {area}"));
+                        }
+                        WorkerMessage::AvScanFinished(report) => {
+                            *av_busy_c.borrow_mut() = false;
+                            populate_antivirus_view(
+                                &report,
+                                &dash_av_badge_c,
+                                &dash_av_desc_c,
+                                &av_status_c,
+                                &av_score_c,
+                                &av_engine_c,
+                                &av_findings_c,
+                                &av_q_all_c,
+                                &av_fix_p_c,
+                                &cfg_c,
+                                &paths_c,
+                                &toast_c,
+                                &rescan_av_cb,
+                            );
+                            refresh_q_cb();
+                            *av_store.borrow_mut() = Some(report);
+
+                            if let (Some(scan), Some(disk)) = (
+                                scan_store.borrow().as_ref(),
+                                disk_store.borrow().as_ref(),
+                            ) {
+                                let av_ref = av_store.borrow().clone();
+                                update_dashboard_and_cleanup(
+                                    scan,
+                                    disk,
+                                    av_ref.as_ref(),
+                                    &cfg_c,
+                                    &paths_c,
+                                    &gauge_c,
+                                    &hero_hl,
+                                    &hero_sub,
+                                    &bar_dash,
+                                    &rec_box,
+                                    &slices_dash,
+                                    &cleanup_box,
+                                    &cleanup_lbl,
+                                    &win_c,
+                                    &modal_c,
+                                    &nl_c,
+                                );
+                            }
+                        }
                         WorkerMessage::CleanStep {
                             index,
                             total,
@@ -1524,9 +1874,11 @@ impl OmaCleanerApp {
                                 report.total_items_cleaned
                             )));
 
+                            let av_ref = av_store.borrow().clone();
                             update_dashboard_and_cleanup(
                                 &rescan,
                                 &disk,
+                                av_ref.as_ref(),
                                 &cfg_c,
                                 &paths_c,
                                 &gauge_c,
@@ -1570,10 +1922,12 @@ impl OmaCleanerApp {
             });
         }
 
-        // Kick off initial non-blocking system scan + startup load
+        // Kick off initial non-blocking system scan, security shield scan & startup load
         refresh_maintenance_ui();
         refresh_history_ui();
+        refresh_quarantine_ui();
         start_full_scan();
+        start_av_scan(AvScanScope::QuickScan);
         start_startup_refresh();
 
         Rc::new(Self { window, nav_list })
@@ -1590,6 +1944,7 @@ impl OmaCleanerApp {
 fn update_dashboard_and_cleanup(
     scan: &FullScanReport,
     disk: &DiskAnalysisReport,
+    av_report: Option<&AvScanReport>,
     config: &Rc<RefCell<AppConfig>>,
     paths: &SystemPaths,
     gauge: &SpaceRecoveryGauge,
@@ -1632,7 +1987,12 @@ fn update_dashboard_and_cleanup(
 
     // Populate Recommendations
     clear_box(rec_box);
-    let recs = RecommendationEngine::generate(scan, Some(disk), &config.borrow());
+    let recs = RecommendationEngine::generate_with_security(
+        scan,
+        Some(disk),
+        av_report,
+        &config.borrow(),
+    );
     if recs.is_empty() {
         let clean_lbl = gtk4::Label::new(Some(
             "Your system caches and logs are lean — no immediate cleanup actions needed.",
@@ -1666,13 +2026,23 @@ fn update_dashboard_and_cleanup(
             let modal_ref = open_modal.clone();
             let nl_ref = nav_list.clone();
             let rel_cat = rec.related_category;
+            let action_lbl = rec.action_label.clone();
             act_btn.connect_clicked(move |_| {
                 if let Some(cat) = rel_cat {
                     let mut set = BTreeSet::new();
                     set.insert(cat);
                     modal_ref(set, format!("Clean {}", cat.title()));
-                } else if let Some(r) = nl_ref.row_at_index(3) {
-                    nl_ref.select_row(Some(&r));
+                } else {
+                    let target_idx = if action_lbl.contains("Antivirus") {
+                        2
+                    } else if action_lbl.contains("Analyzer") {
+                        3
+                    } else {
+                        4
+                    };
+                    if let Some(r) = nl_ref.row_at_index(target_idx) {
+                        nl_ref.select_row(Some(&r));
+                    }
                 }
             });
 
@@ -2235,5 +2605,338 @@ pub fn save_window_png(window: &adw::ApplicationWindow, out_path: &std::path::Pa
         let texture = renderer.render_texture(&node, Some(&rect));
         let _ = texture.save_to_png(out_path);
         renderer.unrealize();
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn populate_antivirus_view(
+    report: &AvScanReport,
+    dash_badge: &gtk4::Label,
+    dash_desc: &gtk4::Label,
+    av_status_lbl: &gtk4::Label,
+    av_score_pill: &gtk4::Label,
+    av_engine_pill: &gtk4::Label,
+    findings_box: &gtk4::Box,
+    quarantine_all_btn: &gtk4::Button,
+    fix_perms_btn: &gtk4::Button,
+    config: &Rc<RefCell<AppConfig>>,
+    paths: &SystemPaths,
+    toast_overlay: &adw::ToastOverlay,
+    rescan_av: &Rc<dyn Fn(AvScanScope)>,
+) {
+    let threat_count = report
+        .findings
+        .iter()
+        .filter(|f| !matches!(f.category, ThreatCategory::InsecurePermission))
+        .count();
+    let perm_count = report
+        .findings
+        .iter()
+        .filter(|f| matches!(f.category, ThreatCategory::InsecurePermission))
+        .count();
+
+    for lbl in [dash_badge, av_score_pill] {
+        lbl.remove_css_class("oma-pill-safe");
+        lbl.remove_css_class("oma-pill-warn");
+        lbl.remove_css_class("oma-pill-danger");
+        lbl.remove_css_class("oma-pill-muted");
+        if threat_count > 0 {
+            lbl.add_css_class("oma-pill-danger");
+            lbl.set_text(&format!("{}/100 • {} Threat(s)", report.security_score, threat_count));
+        } else if perm_count > 0 {
+            lbl.add_css_class("oma-pill-warn");
+            lbl.set_text(&format!("{}/100 • {} Notice(s)", report.security_score, perm_count));
+        } else {
+            lbl.add_css_class("oma-pill-safe");
+            lbl.set_text(&format!("{}/100 • Protected", report.security_score));
+        }
+    }
+
+    dash_desc.set_text(&format!(
+        "{} — {} files ({}) & {} processes checked in {} ms",
+        report.status_headline,
+        report.files_scanned,
+        format_bytes(report.bytes_scanned),
+        report.processes_scanned,
+        report.duration_ms
+    ));
+    av_status_lbl.set_text(&format!(
+        "{}  •  Scope: {}  •  {} files ({}) & {} processes scanned in {} ms",
+        report.status_headline,
+        report.scope_label,
+        report.files_scanned,
+        format_bytes(report.bytes_scanned),
+        report.processes_scanned,
+        report.duration_ms
+    ));
+    av_engine_pill.set_text(if report.clamav_used {
+        "Engine: Native Rust + ClamAV Active"
+    } else {
+        "Engine: Native Rust SHA-256 + Heuristics"
+    });
+
+    let has_quarantinable = report.findings.iter().any(|f| f.can_quarantine);
+    let has_fixable_perms = report.findings.iter().any(|f| f.can_fix_permission);
+    quarantine_all_btn.set_sensitive(has_quarantinable);
+    fix_perms_btn.set_sensitive(has_fixable_perms);
+
+    clear_box(findings_box);
+    if report.findings.is_empty() {
+        let ok_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        ok_row.add_css_class("oma-row-item");
+        let icon = gtk4::Image::from_icon_name("security-high-symbolic");
+        icon.set_pixel_size(22);
+        let lbl = gtk4::Label::new(Some(
+            "System is clean — no malware signatures, reverse shells, miners, suspicious autostart hooks, or weak SSH/GPG permissions detected.",
+        ));
+        lbl.set_wrap(true);
+        lbl.set_xalign(0.0);
+        lbl.add_css_class("oma-muted");
+        ok_row.append(&icon);
+        ok_row.append(&lbl);
+        findings_box.append(&ok_row);
+        return;
+    }
+
+    for finding in &report.findings {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        card.add_css_class("oma-row-item");
+
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let title = gtk4::Label::new(Some(&finding.title));
+        title.set_halign(gtk4::Align::Start);
+        title.set_hexpand(true);
+        title.add_css_class("oma-card-title");
+
+        let sev_pill = gtk4::Label::new(Some(finding.severity.label()));
+        sev_pill.add_css_class(match finding.severity {
+            ThreatSeverity::Critical | ThreatSeverity::High => "oma-pill-danger",
+            ThreatSeverity::Medium => "oma-pill-warn",
+            ThreatSeverity::Low => "oma-pill-accent",
+        });
+
+        let cat_pill = gtk4::Label::new(Some(finding.category.label()));
+        cat_pill.add_css_class("oma-pill-muted");
+
+        top.append(&title);
+        top.append(&cat_pill);
+        top.append(&sev_pill);
+        card.append(&top);
+
+        let desc = gtk4::Label::new(Some(&finding.description));
+        desc.set_wrap(true);
+        desc.set_xalign(0.0);
+        desc.add_css_class("oma-muted");
+        card.append(&desc);
+
+        if let Some(p) = &finding.path {
+            let meta_line = if let Some(hash) = &finding.sha256 {
+                format!(
+                    "{}  ({})  •  SHA-256: {}...",
+                    p.display(),
+                    format_bytes(finding.size_bytes),
+                    &hash[..16.min(hash.len())]
+                )
+            } else {
+                format!("{}  ({})", p.display(), format_bytes(finding.size_bytes))
+            };
+            let p_lbl = gtk4::Label::new(Some(&meta_line));
+            p_lbl.set_halign(gtk4::Align::Start);
+            p_lbl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            p_lbl.add_css_class("oma-mono");
+            p_lbl.add_css_class("oma-muted");
+            card.append(&p_lbl);
+        }
+
+        let actions = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        actions.set_halign(gtk4::Align::End);
+
+        if finding.can_quarantine {
+            let q_btn = gtk4::Button::with_label("Quarantine");
+            q_btn.add_css_class("oma-btn-primary");
+            let p_c = paths.clone();
+            let f_c: ThreatFinding = finding.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_c = rescan_av.clone();
+            q_btn.connect_clicked(move |_| {
+                let av = AntivirusEngine::new(p_c.clone());
+                match av.quarantine_finding(&f_c) {
+                    Ok(rec) => {
+                        toast_c.add_toast(adw::Toast::new(&format!(
+                            "Quarantined '{}' safely",
+                            rec.signature_name
+                        )));
+                        rescan_c(AvScanScope::QuickScan);
+                    }
+                    Err(e) => {
+                        toast_c.add_toast(adw::Toast::new(&format!("Quarantine failed: {e}")));
+                    }
+                }
+            });
+            actions.append(&q_btn);
+        }
+
+        if finding.can_fix_permission {
+            if let (Some(target_p), RecommendedAction::FixPermissions { target_mode }) =
+                (&finding.path, &finding.recommended_action)
+            {
+                let fix_btn = gtk4::Button::with_label(&format!(
+                    "Fix Mode ({:04o})",
+                    target_mode & 0o777
+                ));
+                fix_btn.add_css_class("oma-btn-primary");
+                let p_c = paths.clone();
+                let tp = target_p.clone();
+                let mode_val = *target_mode;
+                let toast_c = toast_overlay.clone();
+                let rescan_c = rescan_av.clone();
+                fix_btn.connect_clicked(move |_| {
+                    let av = AntivirusEngine::new(p_c.clone());
+                    match av.fix_permission(&tp, mode_val) {
+                        Ok(msg) => {
+                            toast_c.add_toast(adw::Toast::new(&msg));
+                            rescan_c(AvScanScope::QuickScan);
+                        }
+                        Err(e) => {
+                            toast_c.add_toast(adw::Toast::new(&format!("Permission fix failed: {e}")));
+                        }
+                    }
+                });
+                actions.append(&fix_btn);
+            }
+        }
+
+        if let Some(hash) = &finding.sha256 {
+            let trust_btn = gtk4::Button::with_label("Trust Hash");
+            trust_btn.add_css_class("oma-btn-deep");
+            let cfg_c = config.clone();
+            let p_c = paths.clone();
+            let h_c = hash.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_c = rescan_av.clone();
+            trust_btn.connect_clicked(move |_| {
+                {
+                    let mut cfg = cfg_c.borrow_mut();
+                    cfg.trusted_sha256_hashes.insert(h_c.clone());
+                    let _ = cfg.save(&p_c);
+                }
+                toast_c.add_toast(adw::Toast::new("Added file SHA-256 to trusted allowlist"));
+                rescan_c(AvScanScope::QuickScan);
+            });
+            actions.append(&trust_btn);
+        }
+
+        if actions.first_child().is_some() {
+            card.append(&actions);
+        }
+        findings_box.append(&card);
+    }
+}
+
+fn populate_quarantine_vault(
+    vault_box: &gtk4::Box,
+    vault_badge: &gtk4::Label,
+    records: &[QuarantineRecord],
+    paths: &SystemPaths,
+    toast_overlay: &adw::ToastOverlay,
+    rescan_av: &Rc<dyn Fn(AvScanScope)>,
+) {
+    vault_badge.set_text(&format!("{} isolated", records.len()));
+    vault_badge.remove_css_class("oma-pill-warn");
+    vault_badge.remove_css_class("oma-pill-muted");
+    vault_badge.add_css_class(if records.is_empty() {
+        "oma-pill-muted"
+    } else {
+        "oma-pill-warn"
+    });
+
+    clear_box(vault_box);
+    if records.is_empty() {
+        let empty = gtk4::Label::new(Some("Quarantine Vault is empty."));
+        empty.set_halign(gtk4::Align::Start);
+        empty.add_css_class("oma-muted");
+        vault_box.append(&empty);
+        return;
+    }
+
+    for rec in records {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("oma-row-item");
+
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.set_hexpand(true);
+        let title = gtk4::Label::new(Some(&format!(
+            "{}  •  {}",
+            rec.signature_name,
+            format_bytes(rec.size_bytes)
+        )));
+        title.set_halign(gtk4::Align::Start);
+        title.add_css_class("oma-card-title");
+        let sub = gtk4::Label::new(Some(&format!(
+            "Original: {}  •  Isolated: {}",
+            rec.original_path.display(),
+            rec.quarantined_at.format("%Y-%m-%d %H:%M UTC")
+        )));
+        sub.set_halign(gtk4::Align::Start);
+        sub.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        sub.add_css_class("oma-mono");
+        sub.add_css_class("oma-muted");
+        col.append(&title);
+        col.append(&sub);
+
+        let restore_btn = gtk4::Button::with_label("Restore (0600)");
+        restore_btn.set_valign(gtk4::Align::Center);
+        restore_btn.add_css_class("oma-btn-deep");
+        {
+            let p_c = paths.clone();
+            let id_c = rec.id.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_c = rescan_av.clone();
+            restore_btn.connect_clicked(move |_| {
+                let av = AntivirusEngine::new(p_c.clone());
+                match av.restore_quarantined(&id_c) {
+                    Ok(restored) => {
+                        toast_c.add_toast(adw::Toast::new(&format!(
+                            "Restored to {}",
+                            restored.display()
+                        )));
+                        rescan_c(AvScanScope::QuickScan);
+                    }
+                    Err(e) => {
+                        toast_c.add_toast(adw::Toast::new(&format!("Restore failed: {e}")));
+                    }
+                }
+            });
+        }
+
+        let del_btn = gtk4::Button::with_label("Delete");
+        del_btn.set_valign(gtk4::Align::Center);
+        del_btn.add_css_class("oma-btn-deep");
+        {
+            let p_c = paths.clone();
+            let id_c = rec.id.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_c = rescan_av.clone();
+            del_btn.connect_clicked(move |_| {
+                let av = AntivirusEngine::new(p_c.clone());
+                match av.delete_quarantined(&id_c) {
+                    Ok(sz) => {
+                        toast_c.add_toast(adw::Toast::new(&format!(
+                            "Permanently deleted quarantined threat ({})",
+                            format_bytes(sz)
+                        )));
+                        rescan_c(AvScanScope::QuickScan);
+                    }
+                    Err(e) => {
+                        toast_c.add_toast(adw::Toast::new(&format!("Delete failed: {e}")));
+                    }
+                }
+            });
+        }
+
+        row.append(&col);
+        row.append(&restore_btn);
+        row.append(&del_btn);
+        vault_box.append(&row);
     }
 }

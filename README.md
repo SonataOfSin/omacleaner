@@ -32,7 +32,15 @@ Detects, previews, and safely cleans 10 distinct Linux & Omarchy maintenance cat
 - Inspects and toggles **Omarchy 4 Lua autostart** (`~/.config/hypr/autostart.lua`), **Hyprland conf autostart** (`~/.config/hypr/autostart.conf`), and **XDG Autostart** (`~/.config/autostart/*.desktop`) with automatic `.omacleaner.bak` backups.
 - Displays active `systemd` user/system background services sorted by live memory usage while shielding critical desktop & OS daemons (`quickshell`, `waybar`, `mako`, `walker`, `hypridle`, `pipewire`, `wireplumber`, `dbus`, `NetworkManager`, `iwd`).
 
-### 5. Live Omarchy Theme Integration
+### 5. Antivirus & Security Shield
+- **Pure-Rust SHA-256 & Custom Signature Engine**: Zero-dependency FIPS-180-4 SHA-256 scanner with built-in threat indicators (including standard EICAR test verification) and extensible user definitions (`~/.local/share/omacleaner/signatures.json`).
+- **Linux & Omarchy Heuristic Analyzer**: Detects reverse shells (`Heur.Linux.ReverseShell`), unauthorized crypto-miners (`Heur.Linux.CryptoMiner`), obfuscated pipe-to-shell droppers (`Heur.Linux.ObfuscatedDropper`), `LD_PRELOAD` hijacks (`Heur.Linux.LDPreloadHijack`), suspicious ELF executables dropped into `/tmp`, `/var/tmp`, `/dev/shm`, or hidden dotfiles (`Heur.Linux.HiddenTempElf`), and malicious persistence in `~/.config/hypr/autostart.*`, `~/.config/omarchy/hooks/*`, or shell profiles (`Heur.Omarchy.SuspiciousAutostart`).
+- **Active `/proc` Process & Memory Guard**: Flags processes executing from deleted temporary binaries (`(deleted)` in `/tmp` or `/dev/shm`) and active malicious command lines.
+- **Hardening & Permission Auditor**: Audits `~/.ssh` (`0700`), private SSH keys (`0600`), `~/.gnupg` (`0700`), and world-writable executables in `~/.local/bin` or Omarchy hooks with one-click permission repair.
+- **Quarantine Vault**: Isolates detected files inside `~/.local/share/omacleaner/quarantine/` (`0700`) using XOR armoring (`OMACLEANER_QVAULT_V1`) and read-only `0400` permissions, with safe `0600` restoration, permanent deletion, and SHA-256 trust allowlisting.
+- **Optional ClamAV Bridge**: Automatically integrates `clamscan` detections and `freshclam` signature updates when ClamAV is installed.
+
+### 6. Live Omarchy Theme Integration
 - Automatically parses `~/.local/state/omarchy/current/theme/colors.toml` (Omarchy 4) or `~/.config/omarchy/current/theme/colors.toml` (Omarchy 3), plus built-in presets (`Tokyo Night`, `Matte Black`, `Catppuccin Mocha`, `Kanagawa`, `Nord`).
 
 ---
@@ -118,6 +126,19 @@ omacleaner-cli recommendations
 
 # Inspect startup entries and active background services
 omacleaner-cli startup
+
+# Run Antivirus & Security Shield quick scan
+omacleaner-cli av --quick
+
+# Run Full Home scan and isolate detected threats into Quarantine Vault
+omacleaner-cli av --full --quarantine-all
+
+# Scan a custom folder and repair insecure SSH/GPG/hook permissions
+omacleaner-cli av --path ~/Downloads --fix-permissions
+
+# List, restore, or update signatures in the Quarantine Vault
+omacleaner-cli av --list-quarantine
+omacleaner-cli av --update-defs
 
 # Enable weekly automatic low-risk maintenance via systemd --user timer
 omacleaner-cli schedule --enable true --frequency weekly

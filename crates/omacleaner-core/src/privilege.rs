@@ -46,7 +46,8 @@ impl PrivilegeRunner {
         envs: &[(&str, &str)],
     ) -> Result<CommandOutput> {
         // Hard security allowlist: never allow `rm`, `sh`, `bash`, `dd`, etc.
-        const ALLOWED_PRIVILEGED_PROGRAMS: &[&str] = &["paccache", "pacman", "journalctl", "systemctl"];
+        const ALLOWED_PRIVILEGED_PROGRAMS: &[&str] =
+            &["paccache", "pacman", "journalctl", "systemctl", "freshclam"];
         if !ALLOWED_PRIVILEGED_PROGRAMS.contains(&program) {
             bail!(
                 "Security policy blocked privileged execution of non-allowlisted binary '{}'",

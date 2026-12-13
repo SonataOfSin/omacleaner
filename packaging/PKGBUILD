@@ -1,8 +1,8 @@
 # Maintainer: OmaCleaner Contributors <maintainers@omarchy.org>
 pkgname=omacleaner
-pkgver=0.1.0
+pkgver=0.2.0
 pkgrel=1
-pkgdesc="Native system cleaner, storage analyzer, and optimizer designed for Omarchy Linux"
+pkgdesc="Native system cleaner, storage analyzer, optimizer, and antivirus shield designed for Omarchy Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/SonataOfSin/omacleaner"
 license=('MIT')
@@ -10,6 +10,7 @@ depends=('gtk4' 'libadwaita' 'polkit' 'systemd')
 optdepends=(
     'pacman-contrib: official paccache utility for Pacman archive pruning'
     'flatpak: unused Flatpak runtime detection and cleanup'
+    'clamav: optional external malware signature scanning alongside native Rust engine'
 )
 makedepends=('cargo' 'pkgconf')
 source=()

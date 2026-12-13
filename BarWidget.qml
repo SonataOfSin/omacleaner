@@ -81,9 +81,14 @@ BarWidget {
             "BIN=$(command -v omacleaner-cli || true); " +
             "if [ -z \"$BIN\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then BIN=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then BIN=\"$1/target/release/omacleaner-cli\"; fi; " +
-            "if [ -n \"$BIN\" ]; then \"$BIN\" scan --json 2>/dev/null; else " +
-            "C=$(du -sb \"$HOME/.cache\" 2>/dev/null | awk '{print $1}'); " +
-            "echo \"{\\\"total_reclaimable_bytes\\\":${C:-0},\\\"quick_clean_bytes\\\":${C:-0},\\\"fallback\\\":true}\"; fi",
+            "if [ -n \"$BIN\" ]; then " +
+            "  SCAN=$(\"$BIN\" scan --json 2>/dev/null); " +
+            "  AV=$(\"$BIN\" av --quick --json 2>/dev/null); " +
+            "  printf '{\"scan\":%s,\"av\":%s}\n' \"${SCAN:-null}\" \"${AV:-null}\"; " +
+            "else " +
+            "  C=$(du -sb \"$HOME/.cache\" 2>/dev/null | awk '{print $1}'); " +
+            "  echo \"{\\\"scan\\\":{\\\"total_reclaimable_bytes\\\":${C:-0},\\\"quick_clean_bytes\\\":${C:-0}},\\\"av\\\":null,\\\"fallback\\\":true}\"; " +
+            "fi",
             "sh", root.pluginDir
         ]
         stdout: SplitParser {
@@ -97,12 +102,22 @@ BarWidget {
                 return
             try {
                 var parsed = JSON.parse(summaryProc.stdoutBuf)
-                var total = parsed.total_reclaimable_bytes || 0
-                var quick = parsed.quick_clean_bytes || 0
-                root.barLabel = root.formatShortBytes(total)
-                root.tooltipSummary = total > 0
-                    ? "OmaCleaner — " + root.formatShortBytes(total) + " recoverable (" + root.formatShortBytes(quick) + " Quick Clean)"
-                    : "OmaCleaner — System is clean"
+                var scan = parsed.scan || parsed
+                var total = scan.total_reclaimable_bytes || 0
+                var quick = scan.quick_clean_bytes || 0
+                var avRep = parsed.av && parsed.av.report ? parsed.av.report : null
+                var threats = avRep && avRep.findings ? avRep.findings.length : 0
+                var score = avRep && avRep.security_score !== undefined ? avRep.security_score : 100
+
+                if (threats > 0) {
+                    root.barLabel = "⚠ " + threats + " | " + root.formatShortBytes(total)
+                    root.tooltipSummary = "OmaCleaner Shield (" + score + "/100) — " + threats + " security finding(s), " + root.formatShortBytes(total) + " recoverable"
+                } else {
+                    root.barLabel = root.formatShortBytes(total)
+                    root.tooltipSummary = total > 0
+                        ? "OmaCleaner — " + root.formatShortBytes(total) + " recoverable (" + root.formatShortBytes(quick) + " Quick Clean) • Shield: " + score + "/100"
+                        : "OmaCleaner — System clean • Shield: " + score + "/100"
+                }
             } catch (e) {
                 root.barLabel = "Clean"
             }

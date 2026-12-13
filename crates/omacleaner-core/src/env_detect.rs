@@ -21,6 +21,8 @@ pub struct EnvironmentInfo {
     pub has_systemctl: bool,
     pub has_pkexec: bool,
     pub has_omarchy_cli: bool,
+    pub has_clamscan: bool,
+    pub has_freshclam: bool,
     pub is_root: bool,
 }
 
@@ -96,6 +98,8 @@ impl EnvironmentInfo {
             has_systemctl: binary_exists("systemctl", paths),
             has_pkexec: binary_exists("pkexec", paths),
             has_omarchy_cli,
+            has_clamscan: binary_exists("clamscan", paths),
+            has_freshclam: binary_exists("freshclam", paths),
             is_root,
         }
     }

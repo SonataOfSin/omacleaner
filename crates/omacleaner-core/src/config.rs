@@ -53,6 +53,19 @@ pub struct AppConfig {
     pub auto_clean_categories: BTreeSet<CategoryId>,
     /// User's selected categories for interactive cleanup.
     pub selected_categories: BTreeSet<CategoryId>,
+    /// Whether to invoke ClamAV (`clamscan`) alongside the native Rust antivirus engine when installed.
+    #[serde(default = "default_true")]
+    pub av_use_clamav_when_available: bool,
+    /// Whether scheduled automatic maintenance also runs a quick security check.
+    #[serde(default = "default_true")]
+    pub av_auto_scan_on_maintenance: bool,
+    /// SHA-256 hex digests explicitly trusted by the user (excluded from threat detections).
+    #[serde(default)]
+    pub trusted_sha256_hashes: BTreeSet<String>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 impl Default for AppConfig {
@@ -83,6 +96,9 @@ impl Default for AppConfig {
             schedule_frequency: ScheduleFrequency::Weekly,
             auto_clean_categories: auto_clean,
             selected_categories: selected,
+            av_use_clamav_when_available: true,
+            av_auto_scan_on_maintenance: true,
+            trusted_sha256_hashes: BTreeSet::new(),
         }
     }
 }

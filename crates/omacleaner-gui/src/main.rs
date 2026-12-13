@@ -61,10 +61,11 @@ fn main() -> glib::ExitCode {
                 let pages = [
                     (0, "01_dashboard.png"),
                     (1, "02_smart_cleanup.png"),
-                    (2, "03_disk_analyzer.png"),
-                    (3, "04_auto_maintenance.png"),
-                    (4, "05_startup_services.png"),
-                    (5, "06_cleanup_history.png"),
+                    (2, "03_antivirus_security.png"),
+                    (3, "04_disk_analyzer.png"),
+                    (4, "05_auto_maintenance.png"),
+                    (5, "06_startup_services.png"),
+                    (6, "07_cleanup_history.png"),
                 ];
 
                 if current < pages.len() {

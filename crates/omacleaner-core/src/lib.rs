@@ -1,4 +1,5 @@
 pub mod analyzer;
+pub mod antivirus;
 pub mod cleaners;
 pub mod config;
 pub mod env_detect;
@@ -13,6 +14,11 @@ pub mod theme;
 
 pub use analyzer::{
     DirectoryUsageEntry, DiskAnalysisReport, DiskAnalyzer, LargeFileEntry, StorageCategorySlice,
+};
+pub use antivirus::{
+    AntivirusEngine, AvScanProgress, AvScanReport, AvScanScope, CustomSignature, QuarantineRecord,
+    RecommendedAction, ThreatCategory, ThreatFinding, ThreatSeverity, compute_file_sha256,
+    compute_sha256_hex,
 };
 pub use cleaners::{
     format_bytes, CategoryId, CategoryScanResult, CleanExecutionReport, CleanProgress,

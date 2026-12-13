@@ -18,6 +18,9 @@ Panel {
     property bool guiInstalled: false
     property string statusText: "Ready to scan"
     property string diskSummary: "Checking disk capacity..."
+    property string securitySummary: "Security Shield: Checking..."
+    property int securityScore: 100
+    property int threatCount: 0
     property real totalReclaimable: 0
     property real quickCleanBytes: 0
     property var categories: []
@@ -53,21 +56,30 @@ Panel {
     }
 
     function runScan() {
-        if (scanProc.running || cleanProc.running)
+        if (scanProc.running || cleanProc.running || avProc.running)
             return
         root.busy = true
-        root.statusText = "Scanning system caches & storage..."
+        root.statusText = "Scanning system caches, storage & security..."
         scanProc.stdoutBuf = ""
         scanProc.running = true
     }
 
     function runQuickClean() {
-        if (scanProc.running || cleanProc.running || !root.cliInstalled)
+        if (scanProc.running || cleanProc.running || avProc.running || !root.cliInstalled)
             return
         root.busy = true
         root.statusText = "Running safe Quick Clean..."
         cleanProc.stdoutBuf = ""
         cleanProc.running = true
+    }
+
+    function runAvScan() {
+        if (scanProc.running || cleanProc.running || avProc.running || !root.cliInstalled)
+            return
+        root.busy = true
+        root.statusText = "Running Antivirus & Security Shield scan..."
+        avProc.stdoutBuf = ""
+        avProc.running = true
     }
 
     function launchFullApp() {
@@ -110,7 +122,8 @@ Panel {
             "DISK=$(df -h \"$HOME\" 2>/dev/null | awk 'NR==2 {print $3 \" used of \" $2 \" (\" $4 \" free)\"}'); " +
             "if [ -n \"$CLI\" ]; then " +
             "  SCAN=$(\"$CLI\" scan --json 2>/dev/null); " +
-            "  printf '{\"cli\":true,\"gui\":%s,\"disk\":\"%s\",\"scan\":%s}\n' \"$([ -n \"$GUI\" ] && echo true || echo false)\" \"$DISK\" \"$SCAN\"; " +
+            "  AV=$(\"$CLI\" av --quick --json 2>/dev/null); " +
+            "  printf '{\"cli\":true,\"gui\":%s,\"disk\":\"%s\",\"scan\":%s,\"av\":%s}\n' \"$([ -n \"$GUI\" ] && echo true || echo false)\" \"$DISK\" \"${SCAN:-null}\" \"${AV:-null}\"; " +
             "else " +
             "  C_USER=$(du -sb \"$HOME/.cache\" 2>/dev/null | awk '{print $1}'); " +
             "  C_THUMB=$(du -sb \"$HOME/.cache/thumbnails\" 2>/dev/null | awk '{print $1}'); " +
@@ -158,6 +171,15 @@ Panel {
                     root.statusText = root.totalReclaimable > 0
                         ? "Quick Clean: " + root.formatBytes(root.quickCleanBytes) + " safe now"
                         : "System caches are clean"
+
+                    if (data.av && data.av.report) {
+                        var avRep = data.av.report
+                        root.securityScore = avRep.security_score !== undefined ? avRep.security_score : 100
+                        root.threatCount = avRep.findings ? avRep.findings.length : 0
+                        root.securitySummary = root.threatCount > 0
+                            ? "⚠ Shield " + root.securityScore + "/100 • " + root.threatCount + " finding(s) — Open App to review"
+                            : "Shield " + root.securityScore + "/100 • Protected (" + (avRep.files_scanned || 0) + " files checked)"
+                    }
                 } else if (data.fallback) {
                     var fb = data.fallback
                     var total = (fb.cache || 0) + (fb.pacman || 0) + (fb.trash || 0)
@@ -169,7 +191,8 @@ Panel {
                         { title: "Thumbnails", bytes: fb.thumbnails || 0, note: "~/.cache/thumbnails" },
                         { title: "Trash Bin", bytes: fb.trash || 0, note: "~/.local/share/Trash" }
                     ].filter(function(x) { return x.bytes > 0 })
-                    root.statusText = "Build Rust binaries once to enable Quick Clean & full GTK4 GUI"
+                    root.securitySummary = "Build native binaries to enable Antivirus Shield"
+                    root.statusText = "Build Rust binaries once to enable Quick Clean, Antivirus & GUI"
                 }
 
                 if (root.hostWidget && typeof root.hostWidget.refreshSummary === "function")
@@ -213,6 +236,46 @@ Panel {
         }
     }
 
+    Process {
+        id: avProc
+        property string stdoutBuf: ""
+        command: [
+            "sh", "-c",
+            "CLI=$(command -v omacleaner-cli || true); " +
+            "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
+            "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
+            "\"$CLI\" av --quick --json 2>/dev/null",
+            "sh", root.pluginDir
+        ]
+        stdout: SplitParser {
+            splitMarker: ""
+            onRead: function(data) {
+                avProc.stdoutBuf += data
+            }
+        }
+        onExited: function(exitCode) {
+            root.busy = false
+            if (exitCode === 0 && avProc.stdoutBuf) {
+                try {
+                    var parsed = JSON.parse(avProc.stdoutBuf)
+                    var rep = parsed.report || parsed
+                    root.securityScore = rep.security_score !== undefined ? rep.security_score : 100
+                    root.threatCount = rep.findings ? rep.findings.length : 0
+                    root.securitySummary = root.threatCount > 0
+                        ? "⚠ Shield " + root.securityScore + "/100 • " + root.threatCount + " finding(s) — Open App to quarantine"
+                        : "Shield " + root.securityScore + "/100 • Protected (" + (rep.files_scanned || 0) + " files checked)"
+                    root.statusText = rep.status_headline || "Security scan finished"
+                } catch (e) {
+                    root.statusText = "Antivirus scan complete"
+                }
+            } else {
+                root.statusText = "Antivirus scan encountered an error"
+            }
+            if (root.hostWidget && typeof root.hostWidget.refreshSummary === "function")
+                root.hostWidget.refreshSummary()
+        }
+    }
+
     function prettyCategory(id) {
         var map = {
             pacman_cache: "Pacman Cache",
@@ -236,7 +299,7 @@ Panel {
         bar: root.bar
         open: root.opened
         focusTarget: keyCatcher
-        contentWidth: panel.fittedContentWidth(Style.space(340))
+        contentWidth: panel.fittedContentWidth(Style.space(380))
         contentHeight: panel.fittedContentHeight(content.implicitHeight)
 
         PanelKeyCatcher {
@@ -293,6 +356,16 @@ Panel {
 
                 Text {
                     width: parent.width
+                    text: root.securitySummary
+                    color: root.threatCount > 0 ? "#f7768e" : "#9ece6a"
+                    font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                    font.pixelSize: Style.font.caption
+                    font.bold: true
+                    wrapMode: Text.WordWrap
+                }
+
+                Text {
+                    width: parent.width
                     text: root.statusText
                     color: root.barForeground
                     opacity: 0.85
@@ -332,10 +405,10 @@ Panel {
 
                 Row {
                     width: parent.width
-                    spacing: Style.space(8)
+                    spacing: Style.space(6)
 
                     Rectangle {
-                        width: (parent.width - Style.space(16)) / 3
+                        width: root.cliInstalled ? (parent.width - Style.space(18)) / 4 : (parent.width - Style.space(6)) / 3
                         height: Style.space(30)
                         radius: Style.space(6)
                         color: scanMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.16) : Qt.rgba(1, 1, 1, 0.08)
@@ -359,7 +432,7 @@ Panel {
                     }
 
                     Rectangle {
-                        width: (parent.width - Style.space(16)) / 3
+                        width: (parent.width - Style.space(18)) / 4
                         height: Style.space(30)
                         radius: Style.space(6)
                         visible: root.cliInstalled
@@ -367,7 +440,7 @@ Panel {
 
                         Text {
                             anchors.centerIn: parent
-                            text: "Quick Clean"
+                            text: "Clean"
                             color: root.barForeground
                             font.family: root.bar ? root.bar.fontFamily : Style.font.family
                             font.pixelSize: Style.font.caption
@@ -384,7 +457,32 @@ Panel {
                     }
 
                     Rectangle {
-                        width: root.cliInstalled ? (parent.width - Style.space(16)) / 3 : (parent.width - Style.space(8)) * 2 / 3
+                        width: (parent.width - Style.space(18)) / 4
+                        height: Style.space(30)
+                        radius: Style.space(6)
+                        visible: root.cliInstalled
+                        color: avMouse.containsMouse ? Qt.rgba(0.62, 0.81, 0.42, 0.42) : Qt.rgba(0.62, 0.81, 0.42, 0.24)
+
+                        Text {
+                            anchors.centerIn: parent
+                            text: "AV Scan"
+                            color: root.barForeground
+                            font.family: root.bar ? root.bar.fontFamily : Style.font.family
+                            font.pixelSize: Style.font.caption
+                            font.bold: true
+                        }
+
+                        MouseArea {
+                            id: avMouse
+                            anchors.fill: parent
+                            hoverEnabled: true
+                            cursorShape: Qt.PointingHandCursor
+                            onClicked: root.runAvScan()
+                        }
+                    }
+
+                    Rectangle {
+                        width: root.cliInstalled ? (parent.width - Style.space(18)) / 4 : (parent.width - Style.space(6)) * 2 / 3
                         height: Style.space(30)
                         radius: Style.space(6)
                         color: appMouse.containsMouse ? Qt.rgba(1, 1, 1, 0.18) : Qt.rgba(1, 1, 1, 0.10)

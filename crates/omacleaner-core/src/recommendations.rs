@@ -1,4 +1,5 @@
 use crate::analyzer::DiskAnalysisReport;
+use crate::antivirus::{AvScanReport, ThreatCategory};
 use crate::cleaners::{format_bytes, CategoryId, FullScanReport};
 use crate::config::AppConfig;
 use serde::{Deserialize, Serialize};
@@ -30,7 +31,54 @@ impl RecommendationEngine {
         disk: Option<&DiskAnalysisReport>,
         config: &AppConfig,
     ) -> Vec<CleanupRecommendation> {
+        Self::generate_with_security(scan, disk, None, config)
+    }
+
+    pub fn generate_with_security(
+        scan: &FullScanReport,
+        disk: Option<&DiskAnalysisReport>,
+        av: Option<&AvScanReport>,
+        config: &AppConfig,
+    ) -> Vec<CleanupRecommendation> {
         let mut recs = Vec::new();
+
+        if let Some(av_report) = av {
+            let malware_count = av_report
+                .findings
+                .iter()
+                .filter(|f| !matches!(f.category, ThreatCategory::InsecurePermission))
+                .count();
+            let hardening_count = av_report
+                .findings
+                .iter()
+                .filter(|f| matches!(f.category, ThreatCategory::InsecurePermission))
+                .count();
+            if malware_count > 0 {
+                recs.push(CleanupRecommendation {
+                    severity: RecommendationSeverity::High,
+                    headline: format!(
+                        "Security Alert: {malware_count} potential threat(s) detected by Antivirus Shield."
+                    ),
+                    explanation: "Open Antivirus & Security to inspect hashes/heuristics and safely isolate threats into the Quarantine Vault."
+                        .to_string(),
+                    potential_savings_bytes: av_report.findings.iter().map(|f| f.size_bytes).sum(),
+                    related_category: None,
+                    action_label: "Open Antivirus".to_string(),
+                });
+            } else if hardening_count > 0 {
+                recs.push(CleanupRecommendation {
+                    severity: RecommendationSeverity::Medium,
+                    headline: format!(
+                        "{hardening_count} file permission hardening issue(s) found (~/.ssh / ~/.gnupg / hooks)."
+                    ),
+                    explanation: "Open Antivirus & Security to repair exposed key or script permissions with one click."
+                        .to_string(),
+                    potential_savings_bytes: 0,
+                    related_category: None,
+                    action_label: "Open Antivirus".to_string(),
+                });
+            }
+        }
 
         for cat in &scan.categories {
             if !cat.available || cat.reclaimable_bytes == 0 {

@@ -137,4 +137,12 @@ impl SystemPaths {
     pub fn user_autostart_dir(&self) -> PathBuf {
         self.config_dir.join("autostart")
     }
+
+    pub fn quarantine_dir(&self) -> PathBuf {
+        self.app_data_dir().join("quarantine")
+    }
+
+    pub fn custom_signatures_file(&self) -> PathBuf {
+        self.app_data_dir().join("signatures.json")
+    }
 }
