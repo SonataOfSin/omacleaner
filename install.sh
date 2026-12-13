@@ -40,14 +40,7 @@ fi
 echo "Building OmaCleaner (GUI + CLI) in release mode..."
 mkdir -p "$BUILD_DIR"
 cd "$SCRIPT_DIR"
-CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --workspace
-
-# Keep git working tree clean if Cargo generated an untracked Cargo.lock
-if [ -f "$SCRIPT_DIR/Cargo.lock" ] && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-    if ! git -C "$SCRIPT_DIR" ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
-        rm -f "$SCRIPT_DIR/Cargo.lock"
-    fi
-fi
+CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --locked --workspace
 
 # 4. Install user binaries, desktop entry, and icon (no sudo required)
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"

@@ -9,13 +9,13 @@ POLKITDIR ?= $(PREFIX)/share/polkit-1/actions
 all: release
 
 build:
-	cargo build --workspace
+	cargo build --locked --workspace
 
 release:
-	cargo build --release --workspace
+	cargo build --release --locked --workspace
 
 test:
-	cargo test --workspace
+	cargo test --locked --workspace
 
 install: release
 	install -Dm755 target/release/omacleaner "$(DESTDIR)$(BINDIR)/omacleaner"

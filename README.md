@@ -102,7 +102,7 @@ makepkg -si
 
 ### Option C: Build from Source (`Makefile` / `Cargo`)
 ```bash
-cargo build --release --workspace
+cargo build --release --locked --workspace
 sudo make install
 ```
 
@@ -166,5 +166,5 @@ omacleaner-cli history
 
 ## Running Tests
 ```bash
-cargo test --workspace
+cargo test --locked --workspace
 ```
