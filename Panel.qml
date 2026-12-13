@@ -88,6 +88,7 @@ Panel {
             "sh", "-c",
             "BIN=$(command -v omacleaner || true); " +
             "if [ -z \"$BIN\" ] && [ -x \"$HOME/.local/bin/omacleaner\" ]; then BIN=\"$HOME/.local/bin/omacleaner\"; fi; " +
+            "if [ -z \"$BIN\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner\" ]; then BIN=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner\" ]; then BIN=\"$1/target/release/omacleaner\"; fi; " +
             "if [ -n \"$BIN\" ]; then exec \"$BIN\"; fi",
             "sh", root.pluginDir
@@ -115,9 +116,11 @@ Panel {
             "sh", "-c",
             "CLI=$(command -v omacleaner-cli || true); " +
             "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
+            "if [ -z \"$CLI\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\" ]; then CLI=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\"; fi; " +
             "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
             "GUI=$(command -v omacleaner || true); " +
             "if [ -z \"$GUI\" ] && [ -x \"$HOME/.local/bin/omacleaner\" ]; then GUI=\"$HOME/.local/bin/omacleaner\"; fi; " +
+            "if [ -z \"$GUI\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner\" ]; then GUI=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner\"; fi; " +
             "if [ -z \"$GUI\" ] && [ -x \"$1/target/release/omacleaner\" ]; then GUI=\"$1/target/release/omacleaner\"; fi; " +
             "DISK=$(df -h \"$HOME\" 2>/dev/null | awk 'NR==2 {print $3 \" used of \" $2 \" (\" $4 \" free)\"}'); " +
             "if [ -n \"$CLI\" ]; then " +
@@ -210,6 +213,7 @@ Panel {
             "sh", "-c",
             "CLI=$(command -v omacleaner-cli || true); " +
             "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
+            "if [ -z \"$CLI\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\" ]; then CLI=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\"; fi; " +
             "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
             "\"$CLI\" clean --quick --json 2>/dev/null",
             "sh", root.pluginDir
@@ -243,6 +247,7 @@ Panel {
             "sh", "-c",
             "CLI=$(command -v omacleaner-cli || true); " +
             "if [ -z \"$CLI\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then CLI=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
+            "if [ -z \"$CLI\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\" ]; then CLI=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\"; fi; " +
             "if [ -z \"$CLI\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then CLI=\"$1/target/release/omacleaner-cli\"; fi; " +
             "\"$CLI\" av --quick --json 2>/dev/null",
             "sh", root.pluginDir

@@ -80,6 +80,7 @@ BarWidget {
             "sh", "-c",
             "BIN=$(command -v omacleaner-cli || true); " +
             "if [ -z \"$BIN\" ] && [ -x \"$HOME/.local/bin/omacleaner-cli\" ]; then BIN=\"$HOME/.local/bin/omacleaner-cli\"; fi; " +
+            "if [ -z \"$BIN\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\" ]; then BIN=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then BIN=\"$1/target/release/omacleaner-cli\"; fi; " +
             "if [ -n \"$BIN\" ]; then " +
             "  SCAN=$(\"$BIN\" scan --json 2>/dev/null); " +

@@ -5,9 +5,11 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
+BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build"
 
 echo "=== OmaCleaner Installer ==="
-echo "Source directory: $SCRIPT_DIR"
+echo "Source directory : $SCRIPT_DIR"
+echo "Build cache dir  : $BUILD_DIR"
 
 # 1. Check build & runtime dependencies on Arch / Omarchy
 missing_pkgs=()
@@ -27,15 +29,30 @@ if [ "${#missing_pkgs[@]}" -gt 0 ]; then
     fi
 fi
 
-# 2. Build release binaries
-echo "Building OmaCleaner (GUI + CLI) in release mode..."
-cd "$SCRIPT_DIR"
-cargo build --release --workspace
+# 2. Clean any prior in-tree target/ so Omarchy's plugin watcher & validator stay happy
+if [ -d "$SCRIPT_DIR/target" ]; then
+    echo "Cleaning previous in-tree target/ directory..."
+    rm -rf "$SCRIPT_DIR/target"
+fi
 
-# 3. Install user binaries, desktop entry, and icon (no sudo required)
+# 3. Build release binaries outside ~/.config/omarchy/plugins/ to avoid triggering
+#    omarchy-shell hot-reloads during crate compilation.
+echo "Building OmaCleaner (GUI + CLI) in release mode..."
+mkdir -p "$BUILD_DIR"
+cd "$SCRIPT_DIR"
+CARGO_TARGET_DIR="$BUILD_DIR" cargo build --release --workspace
+
+# Keep git working tree clean if Cargo generated an untracked Cargo.lock
+if [ -f "$SCRIPT_DIR/Cargo.lock" ] && git -C "$SCRIPT_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    if ! git -C "$SCRIPT_DIR" ls-files --error-unmatch Cargo.lock >/dev/null 2>&1; then
+        rm -f "$SCRIPT_DIR/Cargo.lock"
+    fi
+fi
+
+# 4. Install user binaries, desktop entry, and icon (no sudo required)
 mkdir -p "$BIN_DIR" "$APP_DIR" "$ICON_DIR"
-install -Dm755 "$SCRIPT_DIR/target/release/omacleaner" "$BIN_DIR/omacleaner"
-install -Dm755 "$SCRIPT_DIR/target/release/omacleaner-cli" "$BIN_DIR/omacleaner-cli"
+install -Dm755 "$BUILD_DIR/release/omacleaner" "$BIN_DIR/omacleaner"
+install -Dm755 "$BUILD_DIR/release/omacleaner-cli" "$BIN_DIR/omacleaner-cli"
 install -Dm644 "$SCRIPT_DIR/packaging/org.omarchy.OmaCleaner.svg" "$ICON_DIR/org.omarchy.OmaCleaner.svg"
 
 sed "s|^Exec=omacleaner$|Exec=$BIN_DIR/omacleaner|" \
@@ -46,7 +63,7 @@ if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database "$APP_DIR" 2>/dev/null || true
 fi
 
-# 4. Ensure ~/.local/bin is in PATH for future shells
+# 5. Ensure ~/.local/bin is in PATH for future shells
 if [[ ":$PATH:" != *":$BIN_DIR:"* ]]; then
     for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
         if [ -f "$rc" ] && ! grep -q '\.local/bin' "$rc"; then
