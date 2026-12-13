@@ -57,6 +57,10 @@ pub enum ThreatCategory {
     HeuristicObfuscatedDropper,
     HeuristicSuspiciousAutostart,
     HeuristicHiddenTempElf,
+    HeuristicCredentialStealer,
+    HeuristicElfMasqueradeOrPacker,
+    RootkitOrIntegrityAnomaly,
+    SuspiciousNetworkSocket,
     SuspiciousProcess,
     InsecurePermission,
     ClamAvDetection,
@@ -71,6 +75,10 @@ impl ThreatCategory {
             ThreatCategory::HeuristicObfuscatedDropper => "Obfuscated Dropper Script",
             ThreatCategory::HeuristicSuspiciousAutostart => "Suspicious Persistence / Hook",
             ThreatCategory::HeuristicHiddenTempElf => "Suspicious Temp / Hidden Binary",
+            ThreatCategory::HeuristicCredentialStealer => "Credential Harvester / Stealer",
+            ThreatCategory::HeuristicElfMasqueradeOrPacker => "Packed or Masqueraded ELF Binary",
+            ThreatCategory::RootkitOrIntegrityAnomaly => "Rootkit / System Integrity Anomaly",
+            ThreatCategory::SuspiciousNetworkSocket => "Suspicious C2 / Miner Network Socket",
             ThreatCategory::SuspiciousProcess => "Suspicious Running Process",
             ThreatCategory::InsecurePermission => "Security Hardening Issue",
             ThreatCategory::ClamAvDetection => "ClamAV Signature Match",
@@ -139,9 +147,11 @@ pub struct AvScanReport {
     pub files_scanned: usize,
     pub bytes_scanned: u64,
     pub processes_scanned: usize,
+    pub network_sockets_scanned: usize,
     pub security_score: u8,
     pub status_headline: String,
     pub clamav_used: bool,
+    pub active_engines: Vec<String>,
     pub findings: Vec<ThreatFinding>,
 }
 
@@ -191,10 +201,10 @@ impl AntivirusEngine {
         let sig_db = self.load_signature_database();
         let targets = self.resolve_scan_targets(&scope);
 
-        // Total steps: file targets + process scan + permission hardening audit + optional clamav
+        // Total steps: file targets + process scan + network socket scan + integrity audit + optional clamav
         let use_clamav =
             !self.paths.is_sandboxed && self.env.has_clamscan && config.av_use_clamav_when_available;
-        let total_areas = targets.len() + 2 + usize::from(use_clamav);
+        let total_areas = targets.len() + 3 + usize::from(use_clamav);
 
         on_progress(AvScanProgress::Started { total_areas });
 
@@ -289,12 +299,26 @@ impl AntivirusEngine {
             }
         }
 
-        // Security Hardening & Permission Audit
-        let perm_step = targets.len() + 2;
+        // Live network socket guard (/proc/net/tcp, /proc/net/tcp6)
+        on_progress(AvScanProgress::ScanningArea {
+            index: targets.len() + 2,
+            total: total_areas,
+            area: "Inspecting network sockets for C2 / miner beacons (/proc/net/tcp)".to_string(),
+        });
+        let (network_sockets_scanned, net_findings) = self.scan_network_sockets();
+        for f in net_findings {
+            let key = format!("{}:{}", f.signature_name, f.title);
+            if seen_keys.insert(key) {
+                findings.push(f);
+            }
+        }
+
+        // Rootkit, SUID & Permission Integrity Audit
+        let perm_step = targets.len() + 3;
         on_progress(AvScanProgress::ScanningArea {
             index: perm_step,
             total: total_areas,
-            area: "Auditing SSH, GPG & Omarchy hook permissions".to_string(),
+            area: "Auditing rootkit preloads, SUID anomalies, SSH, GPG & hook permissions".to_string(),
         });
         for f in self.audit_permissions() {
             let key = format!(
@@ -369,6 +393,11 @@ impl AntivirusEngine {
             format!("Hardening Notice — {hardening_count} permission issue(s) detected")
         };
 
+        let mut active_engines: Vec<String> = ACTIVE_ENGINE_NAMES.iter().map(|s| s.to_string()).collect();
+        if clamav_used {
+            active_engines.push("ClamAV Signature Engine".to_string());
+        }
+
         let report = AvScanReport {
             scanned_at: Utc::now(),
             duration_ms: start.elapsed().as_millis() as u64,
@@ -376,18 +405,21 @@ impl AntivirusEngine {
             files_scanned,
             bytes_scanned,
             processes_scanned,
+            network_sockets_scanned,
             security_score,
             status_headline,
             clamav_used,
+            active_engines,
             findings,
         };
 
         let _ = self.history.append_audit_log(&format!(
-            "[{}] AV-SCAN ({}) files={} procs={} score={}/100 findings={} duration={}ms",
+            "[{}] AV-SCAN ({}) files={} procs={} sockets={} score={}/100 findings={} duration={}ms",
             report.scanned_at.to_rfc3339(),
             report.scope_label,
             report.files_scanned,
             report.processes_scanned,
+            report.network_sockets_scanned,
             report.security_score,
             report.findings.len(),
             report.duration_ms
@@ -657,6 +689,7 @@ impl AntivirusEngine {
                     self.paths.hypr_config_dir(),
                     self.paths.config_dir.join("omarchy/hooks"),
                     self.paths.user_autostart_dir(),
+                    self.paths.systemd_user_dir(),
                     self.paths.home.join(".bashrc"),
                     self.paths.home.join(".zshrc"),
                     self.paths.home.join(".profile"),
@@ -760,28 +793,30 @@ impl AntivirusEngine {
             }
         }
 
-        // 2. ELF Binary placed in risky temp/shm or hidden dotfile in Downloads/Desktop
-        if size_bytes >= 64 && is_risky_binary_location(path, &self.paths) {
-            if is_elf_binary(path) {
+        // 2. ELF deep inspection: extension masquerade, UPX/high-entropy packers, hidden temp binaries
+        if size_bytes >= 64 {
+            if let Some(elf) = inspect_elf_anomalies(path, size_bytes, &self.paths) {
                 let hash = computed_hash.clone().or_else(|| compute_file_sha256(path));
                 if let Some(ref h) = hash {
                     if config.trusted_sha256_hashes.contains(h) {
                         return;
                     }
                 }
-                let sig = "Heur.Linux.HiddenTempElf";
-                let key = format!("{sig}:{}", path.display());
+                let key = format!("{}:{}", elf.signature, path.display());
                 if seen_keys.insert(key) {
                     findings.push(ThreatFinding {
-                        id: format!("elf-{}", hash.as_deref().unwrap_or("00000000")[..8].to_string()),
-                        title: "Suspicious Executable in Temporary/Hidden Folder".to_string(),
-                        signature_name: sig.to_string(),
-                        category: ThreatCategory::HeuristicHiddenTempElf,
-                        severity: ThreatSeverity::High,
+                        id: format!(
+                            "elf-{}",
+                            &hash.as_deref().unwrap_or("00000000")[..8]
+                        ),
+                        title: elf.title,
+                        signature_name: elf.signature.to_string(),
+                        category: elf.category,
+                        severity: elf.severity,
                         path: Some(path.to_path_buf()),
                         sha256: hash,
                         size_bytes,
-                        description: "Compiled ELF binary discovered inside /tmp, /var/tmp, /dev/shm, or as a hidden file in Downloads/Desktop.".to_string(),
+                        description: elf.description,
                         recommended_action: RecommendedAction::QuarantineFile,
                         can_quarantine: true,
                         can_fix_permission: false,
@@ -856,34 +891,93 @@ impl AntivirusEngine {
             };
             scanned += 1;
 
-            // Check deleted binary executing from temp/shm
-            if let Ok(exe_target) = fs::read_link(entry.path().join("exe")) {
-                let exe_str = exe_target.to_string_lossy();
-                if exe_str.ends_with(" (deleted)")
-                    && (exe_str.starts_with("/tmp/")
-                        || exe_str.starts_with("/var/tmp/")
-                        || exe_str.starts_with("/dev/shm/"))
-                {
-                    findings.push(ThreatFinding {
-                        id: format!("proc-del-{pid}"),
-                        title: format!("Deleted Temp Binary Running (PID {pid})"),
-                        signature_name: "Heur.Linux.DeletedTempExec".to_string(),
-                        category: ThreatCategory::SuspiciousProcess,
-                        severity: ThreatSeverity::Critical,
-                        path: None,
-                        sha256: None,
-                        size_bytes: 0,
-                        description: format!(
+            let proc_dir = entry.path();
+            let mk_proc_finding = |id: String,
+                                   title: String,
+                                   sig: &str,
+                                   sev: ThreatSeverity,
+                                   desc: String| ThreatFinding {
+                id,
+                title,
+                signature_name: sig.to_string(),
+                category: ThreatCategory::SuspiciousProcess,
+                severity: sev,
+                path: None,
+                sha256: None,
+                size_bytes: 0,
+                description: desc,
+                recommended_action: RecommendedAction::InspectProcess { pid },
+                can_quarantine: false,
+                can_fix_permission: false,
+            };
+
+            // Fileless execution (memfd_create) and deleted temp binaries
+            if let Ok(exe_target) = fs::read_link(proc_dir.join("exe")) {
+                let exe_str = exe_target.to_string_lossy().to_string();
+                let is_container_runtime = exe_str.contains("runc") || exe_str.contains("crun");
+                if exe_str.contains("memfd:") && !is_container_runtime {
+                    findings.push(mk_proc_finding(
+                        format!("proc-memfd-{pid}"),
+                        format!("Fileless memfd_create Execution (PID {pid})"),
+                        "Heur.Linux.FilelessMemfdExec",
+                        ThreatSeverity::Critical,
+                        format!(
+                            "Process PID {pid} is running directly from an anonymous in-memory file ({exe_str}) created via memfd_create(); modern Linux implants use this to execute without touching disk."
+                        ),
+                    ));
+                } else if is_deleted_temp_path(&exe_str) {
+                    findings.push(mk_proc_finding(
+                        format!("proc-del-{pid}"),
+                        format!("Deleted Temp Binary Running (PID {pid})"),
+                        "Heur.Linux.DeletedTempExec",
+                        ThreatSeverity::Critical,
+                        format!(
                             "Process PID {pid} is executing from a deleted temporary binary ({exe_str}), a common fileless malware persistence technique."
                         ),
-                        recommended_action: RecommendedAction::InspectProcess { pid },
-                        can_quarantine: false,
-                        can_fix_permission: false,
-                    });
+                    ));
                 }
             }
 
-            if let Ok(cmdline_bytes) = fs::read(entry.path().join("cmdline")) {
+            // Process-level LD_PRELOAD injection into temp/hidden paths
+            if let Ok(env_bytes) = fs::read(proc_dir.join("environ")) {
+                for kv in env_bytes.split(|b| *b == 0) {
+                    let kv = String::from_utf8_lossy(kv);
+                    if let Some(val) = kv.strip_prefix("LD_PRELOAD=") {
+                        if val
+                            .split([':', ' '])
+                            .any(|lib| is_temp_or_hidden_lib_path(lib))
+                        {
+                            findings.push(mk_proc_finding(
+                                format!("proc-ldpre-{pid}"),
+                                format!("LD_PRELOAD Injection into Temp/Hidden Library (PID {pid})"),
+                                "Heur.Linux.ProcessLdPreload",
+                                ThreatSeverity::High,
+                                format!(
+                                    "Process PID {pid} was launched with LD_PRELOAD={val}, loading a shared object from a temporary or hidden location — a userland rootkit hooking technique."
+                                ),
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Injected shared objects mapped executable from temp/shm
+            if let Ok(maps) = fs::read_to_string(proc_dir.join("maps")) {
+                if let Some(bad) = find_injected_shared_object(&maps) {
+                    findings.push(mk_proc_finding(
+                        format!("proc-so-{pid}"),
+                        format!("Injected Shared Object in Process Memory (PID {pid})"),
+                        "Heur.Linux.InjectedSharedObject",
+                        ThreatSeverity::Critical,
+                        format!(
+                            "Process PID {pid} has an executable shared library mapped from a temporary location ({bad}), consistent with LD_PRELOAD rootkits and code injection."
+                        ),
+                    ));
+                }
+            }
+
+            if let Ok(cmdline_bytes) = fs::read(proc_dir.join("cmdline")) {
                 let cmdline: String = cmdline_bytes
                     .split(|b| *b == 0)
                     .filter(|s| !s.is_empty())
@@ -892,24 +986,96 @@ impl AntivirusEngine {
                     .join(" ");
                 let lower = cmdline.to_ascii_lowercase();
                 if contains_stratum_or_miner(&lower) || contains_reverse_shell(&lower) {
-                    findings.push(ThreatFinding {
-                        id: format!("proc-cmd-{pid}"),
-                        title: format!("Suspicious Process Command Line (PID {pid})"),
-                        signature_name: "Heur.Linux.SuspiciousProcess".to_string(),
-                        category: ThreatCategory::SuspiciousProcess,
-                        severity: ThreatSeverity::Critical,
-                        path: None,
-                        sha256: None,
-                        size_bytes: 0,
-                        description: format!(
+                    findings.push(mk_proc_finding(
+                        format!("proc-cmd-{pid}"),
+                        format!("Suspicious Process Command Line (PID {pid})"),
+                        "Heur.Linux.SuspiciousProcess",
+                        ThreatSeverity::Critical,
+                        format!(
                             "Process PID {pid} matches suspicious command indicators: {}",
                             cmdline.chars().take(120).collect::<String>()
                         ),
-                        recommended_action: RecommendedAction::InspectProcess { pid },
-                        can_quarantine: false,
-                        can_fix_permission: false,
-                    });
+                    ));
                 }
+            }
+        }
+
+        (scanned, findings)
+    }
+
+    /// Parses `/proc/net/tcp` and `/proc/net/tcp6` (no external tools) and flags established
+    /// connections or listeners on well-known C2, backdoor, IRC-botnet and Stratum-miner ports.
+    fn scan_network_sockets(&self) -> (usize, Vec<ThreatFinding>) {
+        let net_root = if self.paths.is_sandboxed {
+            self.paths.root.join("proc/net")
+        } else {
+            PathBuf::from("/proc/net")
+        };
+
+        let mut scanned = 0usize;
+        let mut findings = Vec::new();
+
+        for (file, v6) in [("tcp", false), ("tcp6", true)] {
+            let Ok(raw) = fs::read_to_string(net_root.join(file)) else {
+                continue;
+            };
+            for line in raw.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() < 4 {
+                    continue;
+                }
+                let (Some((local_ip, local_port)), Some((rem_ip, rem_port))) =
+                    (parse_hex_socket(cols[1], v6), parse_hex_socket(cols[2], v6))
+                else {
+                    continue;
+                };
+                scanned += 1;
+                let state = cols[3];
+
+                let flagged = match state {
+                    // ESTABLISHED outbound to a non-loopback host on a risky remote port
+                    "01" => {
+                        !is_loopback_hex(&rem_ip)
+                            && !is_unspecified_hex(&rem_ip)
+                            && is_suspicious_c2_port(rem_port)
+                    }
+                    // LISTEN on a known backdoor/C2 port exposed beyond loopback
+                    "0A" => !is_loopback_hex(&local_ip) && is_backdoor_listen_port(local_port),
+                    _ => false,
+                };
+                if !flagged {
+                    continue;
+                }
+
+                let (title, desc) = if state == "01" {
+                    (
+                        format!("Outbound Connection to Suspicious Port {rem_port}"),
+                        format!(
+                            "An established TCP connection (local port {local_port}) is talking to remote port {rem_port}, a port commonly used by Stratum crypto-miners, IRC botnets, or reverse-shell listeners. Identify the owning process with `ss -tpn`."
+                        ),
+                    )
+                } else {
+                    (
+                        format!("Unexpected Listener on Backdoor Port {local_port}"),
+                        format!(
+                            "A TCP socket is listening on port {local_port}, a default port for Metasploit/RAT backdoors. Identify the owning process with `ss -tlpn`."
+                        ),
+                    )
+                };
+                findings.push(ThreatFinding {
+                    id: format!("net-{file}-{local_port}-{rem_port}"),
+                    title,
+                    signature_name: "Net.Linux.SuspiciousC2OrMinerSocket".to_string(),
+                    category: ThreatCategory::SuspiciousNetworkSocket,
+                    severity: ThreatSeverity::High,
+                    path: None,
+                    sha256: None,
+                    size_bytes: 0,
+                    description: desc,
+                    recommended_action: RecommendedAction::ReviewConfig,
+                    can_quarantine: false,
+                    can_fix_permission: false,
+                });
             }
         }
 
@@ -1068,6 +1234,99 @@ impl AntivirusEngine {
             }
         }
 
+        // 4. Userland rootkit preload: /etc/ld.so.preload should be absent or empty on a healthy desktop
+        let preload_path = self.paths.root.join("etc/ld.so.preload");
+        if let Ok(raw) = fs::read_to_string(&preload_path) {
+            let libs: Vec<&str> = raw
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                .collect();
+            if !libs.is_empty() {
+                findings.push(ThreatFinding {
+                    id: "rootkit-ld-so-preload".to_string(),
+                    title: "Global /etc/ld.so.preload Library Injection".to_string(),
+                    signature_name: "Rootkit.Linux.LdSoPreload".to_string(),
+                    category: ThreatCategory::RootkitOrIntegrityAnomaly,
+                    severity: ThreatSeverity::Critical,
+                    path: Some(preload_path.clone()),
+                    sha256: None,
+                    size_bytes: raw.len() as u64,
+                    description: format!(
+                        "{} forces {} shared librar{} into every dynamically linked process ({}). Userland rootkits use this to hide files, processes and sockets. Review it and remove unknown entries as root.",
+                        preload_path.display(),
+                        libs.len(),
+                        if libs.len() == 1 { "y" } else { "ies" },
+                        libs.iter().take(3).copied().collect::<Vec<_>>().join(", ")
+                    ),
+                    recommended_action: RecommendedAction::ReviewConfig,
+                    can_quarantine: false,
+                    can_fix_permission: false,
+                });
+            }
+        }
+
+        // 5. SUID/SGID privilege-escalation binaries planted in user-writable or temp locations
+        let suid_roots = [
+            self.paths.home.join("Downloads"),
+            self.paths.home.join("Desktop"),
+            self.paths.home.join(".local/bin"),
+            self.paths.tmp_dir.clone(),
+            self.paths.var_tmp_dir.clone(),
+        ];
+        for root in &suid_roots {
+            for entry in WalkDir::new(root)
+                .follow_links(false)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+                .take(20_000)
+            {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() {
+                    continue;
+                }
+                let mode = meta.permissions().mode();
+                if mode & 0o6000 == 0 {
+                    continue;
+                }
+                let in_home = p.starts_with(&self.paths.home);
+                let safe_mode = match mode & 0o777 {
+                    0 => 0o600,
+                    m => m,
+                };
+                findings.push(ThreatFinding {
+                    id: format!(
+                        "suid-{}",
+                        p.file_name().and_then(|s| s.to_str()).unwrap_or("bin")
+                    ),
+                    title: "SUID/SGID Binary in User-Writable Location".to_string(),
+                    signature_name: "Audit.Linux.SuspiciousSuidBinary".to_string(),
+                    category: ThreatCategory::RootkitOrIntegrityAnomaly,
+                    severity: ThreatSeverity::Critical,
+                    path: Some(p.to_path_buf()),
+                    sha256: None,
+                    size_bytes: meta.len(),
+                    description: format!(
+                        "{} has the {} bit set (mode {:04o}). Legitimate SUID/SGID programs live in system directories; one in a user or temp folder is a privilege-escalation backdoor pattern.",
+                        p.display(),
+                        if mode & 0o4000 != 0 { "SUID" } else { "SGID" },
+                        mode & 0o7777
+                    ),
+                    recommended_action: if in_home {
+                        RecommendedAction::FixPermissions { target_mode: safe_mode }
+                    } else {
+                        RecommendedAction::ReviewConfig
+                    },
+                    can_quarantine: false,
+                    can_fix_permission: in_home,
+                });
+            }
+        }
+
         findings
     }
 
@@ -1134,6 +1393,48 @@ impl AntivirusEngine {
         }
 
         Some(findings)
+    }
+
+    /// Adds (or updates) a user-supplied SHA-256 threat signature in
+    /// `~/.local/share/omacleaner/signatures.json`. The hash is validated (64 hex chars) and normalized.
+    pub fn add_custom_signature(
+        &self,
+        sha256: &str,
+        name: &str,
+        severity: ThreatSeverity,
+    ) -> Result<CustomSignature> {
+        let hash = sha256.trim().to_ascii_lowercase();
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            bail!("'{sha256}' is not a valid SHA-256 hash (expected 64 hexadecimal characters)");
+        }
+        let name = name.trim();
+        if name.is_empty() || name.len() > 120 || name.chars().any(|c| c.is_control()) {
+            bail!("Signature name must be 1-120 printable characters");
+        }
+
+        let mut sigs = self.load_custom_signatures();
+        sigs.retain(|s| s.sha256.trim().to_ascii_lowercase() != hash);
+        let sig = CustomSignature {
+            sha256: hash,
+            name: name.to_string(),
+            severity,
+        };
+        sigs.push(sig.clone());
+
+        let file = self.paths.custom_signatures_file();
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&file, serde_json::to_string_pretty(&sigs)?)?;
+        let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+
+        let _ = self.history.append_audit_log(&format!(
+            "[{}] AV-ADD-SIGNATURE name={} sha256={}",
+            Utc::now().to_rfc3339(),
+            sig.name,
+            sig.sha256
+        ));
+        Ok(sig)
     }
 
     fn load_custom_signatures(&self) -> Vec<CustomSignature> {
@@ -1221,6 +1522,7 @@ fn is_persistence_path(path: &Path, paths: &SystemPaths) -> bool {
     path.starts_with(paths.hypr_config_dir())
         || path.starts_with(paths.config_dir.join("omarchy/hooks"))
         || path.starts_with(paths.user_autostart_dir())
+        || path.starts_with(paths.systemd_user_dir())
         || is_user_shell_rc(path)
 }
 
@@ -1247,17 +1549,6 @@ fn is_risky_binary_location(path: &Path, paths: &SystemPaths) -> bool {
     is_hidden
         && (path.starts_with(paths.home.join("Downloads"))
             || path.starts_with(paths.home.join("Desktop")))
-}
-
-fn is_elf_binary(path: &Path) -> bool {
-    let Ok(mut f) = File::open(path) else {
-        return false;
-    };
-    let mut magic = [0u8; 4];
-    if f.read_exact(&mut magic).is_err() {
-        return false;
-    }
-    magic == [0x7F, b'E', b'L', b'F']
 }
 
 fn should_run_text_heuristics(path: &Path, meta: &fs::Metadata, is_persistence: bool) -> bool {
@@ -1316,6 +1607,33 @@ fn analyze_script_heuristics(
             ThreatCategory::HeuristicCryptoMiner,
             ThreatSeverity::High,
             "Detected unauthorized cryptocurrency mining pool protocol (stratum) or miner configuration.".to_string(),
+        ));
+    }
+
+    if contains_credential_harvester(&lower) {
+        return Some((
+            "Heur.Linux.CredentialHarvester",
+            ThreatCategory::HeuristicCredentialStealer,
+            ThreatSeverity::Critical,
+            "Script reads multiple developer/desktop credential stores (SSH keys, npm/PyPI/AWS/Kube tokens, browser logins) and ships data over the network — the signature of supply-chain credential stealers.".to_string(),
+        ));
+    }
+
+    if contains_rootkit_or_tunnel_dropper(&lower) {
+        return Some((
+            "Heur.Linux.RootkitOrTunnelDropper",
+            ThreatCategory::RootkitOrIntegrityAnomaly,
+            ThreatSeverity::Critical,
+            "Script writes /etc/ld.so.preload, compiles a shared-object hook into a temp path, or deploys a covert GSocket tunnel — rootkit / backdoor installer behaviour.".to_string(),
+        ));
+    }
+
+    if contains_systemd_user_implant(&lower) {
+        return Some((
+            "Heur.Linux.SystemdUserImplant",
+            ThreatCategory::HeuristicSuspiciousAutostart,
+            ThreatSeverity::Critical,
+            "systemd unit executes a binary from /tmp, /var/tmp, /dev/shm, memfd or a hidden file — a common user-level persistence implant.".to_string(),
         ));
     }
 
@@ -1584,4 +1902,272 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
         out.push(HEX[(b & 0x0f) as usize] as char);
     }
     out
+}
+
+// ============================================================================
+// Multi-layer EDR helpers: ELF inspection, entropy, process maps, sockets, rules
+// ============================================================================
+
+/// Protection layers reported in every scan so users can see exactly what is active.
+pub const ACTIVE_ENGINE_NAMES: [&str; 6] = [
+    "SHA-256 Signature DB",
+    "YARA-Lite Multi-Pattern Heuristics",
+    "ELF Entropy & Masquerade Inspector",
+    "Fileless memfd & /proc/maps Guard",
+    "Rootkit & SUID Integrity Auditor",
+    "Live /proc/net/tcp C2 Socket Guard",
+];
+
+const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
+const ELF_SAMPLE_BYTES: u64 = 64 * 1024;
+const PACKED_ENTROPY_THRESHOLD: f64 = 7.25;
+const MASQUERADE_EXTENSIONS: &[&str] = &[
+    "pdf", "jpg", "jpeg", "png", "gif", "webp", "svg", "txt", "md", "doc", "docx", "xls", "xlsx",
+    "ppt", "pptx", "odt", "mp3", "mp4", "mkv", "avi", "zip", "tar", "gz", "csv",
+];
+
+/// Shannon entropy in bits per byte (`0.0..=8.0`): `H = -sum(p_i * log2(p_i))`.
+/// Encrypted or packed executables sit close to 8.0; ordinary code and text are far lower.
+pub fn compute_shannon_entropy(data: &[u8]) -> f64 {
+    if data.is_empty() {
+        return 0.0;
+    }
+    let mut freq = [0usize; 256];
+    for &b in data {
+        freq[b as usize] += 1;
+    }
+    let len = data.len() as f64;
+    freq.iter()
+        .filter(|&&c| c > 0)
+        .map(|&c| {
+            let p = c as f64 / len;
+            -p * p.log2()
+        })
+        .sum()
+}
+
+struct ElfAnomaly {
+    signature: &'static str,
+    title: String,
+    category: ThreatCategory,
+    severity: ThreatSeverity,
+    description: String,
+}
+
+/// Structural ELF checks: extension masquerading, UPX/high-entropy packing, and hidden temp binaries.
+fn inspect_elf_anomalies(path: &Path, size_bytes: u64, paths: &SystemPaths) -> Option<ElfAnomaly> {
+    let ext = path
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let masquerade_ext = MASQUERADE_EXTENSIONS.contains(&ext.as_str());
+    let risky = is_risky_binary_location(path, paths);
+    let user_drop = path.starts_with(paths.home.join("Downloads"))
+        || path.starts_with(paths.home.join("Desktop"));
+    if !masquerade_ext && !risky && !user_drop {
+        return None;
+    }
+
+    let mut sample = Vec::with_capacity(ELF_SAMPLE_BYTES as usize);
+    File::open(path)
+        .ok()?
+        .take(ELF_SAMPLE_BYTES)
+        .read_to_end(&mut sample)
+        .ok()?;
+    if sample.len() < 4 || sample[..4] != ELF_MAGIC {
+        return None;
+    }
+
+    if masquerade_ext {
+        return Some(ElfAnomaly {
+            signature: "Heur.Linux.ElfMasquerade",
+            title: format!("Executable Disguised as .{ext} File"),
+            category: ThreatCategory::HeuristicElfMasqueradeOrPacker,
+            severity: ThreatSeverity::Critical,
+            description: format!(
+                "This file is named like a harmless .{ext} document/media file but is really a compiled ELF executable — a classic social-engineering trick."
+            ),
+        });
+    }
+
+    let has_upx = sample.windows(4).any(|w| w == b"UPX!");
+    let entropy = compute_shannon_entropy(&sample);
+    if has_upx || (size_bytes >= 1024 && sample.len() >= 1024 && entropy >= PACKED_ENTROPY_THRESHOLD) {
+        return Some(ElfAnomaly {
+            signature: "Heur.Linux.PackedOrEncryptedElf",
+            title: "Packed or Encrypted Executable in User Space".to_string(),
+            category: ThreatCategory::HeuristicElfMasqueradeOrPacker,
+            severity: ThreatSeverity::High,
+            description: if has_upx {
+                "ELF binary carries a UPX packer header and sits in a download, temp or hidden location; packers are widely used to hide malware from scanners.".to_string()
+            } else {
+                format!(
+                    "ELF binary has {entropy:.2} bits/byte entropy (>= {PACKED_ENTROPY_THRESHOLD}), indicating packed or encrypted code, and sits in a download, temp or hidden location."
+                )
+            },
+        });
+    }
+
+    if risky {
+        return Some(ElfAnomaly {
+            signature: "Heur.Linux.HiddenTempElf",
+            title: "Suspicious Executable in Temporary/Hidden Folder".to_string(),
+            category: ThreatCategory::HeuristicHiddenTempElf,
+            severity: ThreatSeverity::High,
+            description: "Compiled ELF binary discovered inside /tmp, /var/tmp, /dev/shm, or as a hidden file in Downloads/Desktop.".to_string(),
+        });
+    }
+    None
+}
+
+fn has_temp_prefix(p: &str) -> bool {
+    p.starts_with("/tmp/") || p.starts_with("/var/tmp/") || p.starts_with("/dev/shm/")
+}
+
+fn is_deleted_temp_path(exe: &str) -> bool {
+    exe.ends_with(" (deleted)") && has_temp_prefix(exe)
+}
+
+fn is_temp_or_hidden_lib_path(lib: &str) -> bool {
+    let lib = lib.trim();
+    if lib.is_empty() {
+        return false;
+    }
+    has_temp_prefix(lib)
+        || Path::new(lib)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with('.'))
+            .unwrap_or(false)
+}
+
+/// Returns the first executable shared object mapped from a temp location in a `/proc/<pid>/maps` dump.
+fn find_injected_shared_object(maps: &str) -> Option<String> {
+    for line in maps.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() < 6 || !fields[1].contains('x') {
+            continue;
+        }
+        let path = fields[5..].join(" ");
+        let clean = path.trim_end_matches(" (deleted)");
+        if has_temp_prefix(clean) && (clean.ends_with(".so") || clean.contains(".so.")) {
+            return Some(path);
+        }
+    }
+    None
+}
+
+/// Parses a `/proc/net/tcp{,6}` `HEXIP:HEXPORT` column into (uppercase hex ip, port).
+fn parse_hex_socket(col: &str, v6: bool) -> Option<(String, u16)> {
+    let (ip, port) = col.split_once(':')?;
+    let expected = if v6 { 32 } else { 8 };
+    if ip.len() != expected {
+        return None;
+    }
+    let port = u16::from_str_radix(port, 16).ok()?;
+    Some((ip.to_ascii_uppercase(), port))
+}
+
+fn is_loopback_hex(ip: &str) -> bool {
+    matches!(
+        ip,
+        "0100007F"
+            | "00000000000000000000000001000000"
+            | "0000000000000000FFFF00000100007F"
+    )
+}
+
+fn is_unspecified_hex(ip: &str) -> bool {
+    ip.bytes().all(|b| b == b'0')
+}
+
+/// Remote ports used by Metasploit defaults, common RATs, Stratum miners, and IRC botnets.
+fn is_suspicious_c2_port(port: u16) -> bool {
+    matches!(port, 4444 | 1337 | 31337 | 3333 | 5555 | 14444 | 6667 | 6697)
+}
+
+/// Local listening ports that default backdoors/RATs bind.
+fn is_backdoor_listen_port(port: u16) -> bool {
+    matches!(port, 4444 | 1337 | 31337)
+}
+
+fn contains_credential_harvester(lower: &str) -> bool {
+    const STORE_GROUPS: &[&[&str]] = &[
+        &[".npmrc", "_authtoken"],
+        &[".pypirc"],
+        &[".aws/credentials"],
+        &[".kube/config"],
+        &[".ssh/id_"],
+        &["login data", "cookies.sqlite"],
+        &[".gnupg"],
+        &[".git-credentials"],
+    ];
+    const SOFT_EXFIL: &[&str] = &[
+        "curl ", "wget ", "urllib", "requests.post", "fetch(", "/dev/tcp/", " nc ", "socket.connect",
+    ];
+    const HARD_EXFIL: &[&str] = &[
+        "discord.com/api/webhooks",
+        "api.telegram.org/bot",
+        "transfer.sh",
+        "pastebin.com",
+        "webhook.site",
+        "ngrok",
+    ];
+    let stores = STORE_GROUPS
+        .iter()
+        .filter(|g| g.iter().any(|needle| lower.contains(needle)))
+        .count();
+    let soft = SOFT_EXFIL.iter().any(|n| lower.contains(n));
+    let hard = HARD_EXFIL.iter().any(|n| lower.contains(n));
+    // Two or more distinct credential stores plus any exfil primitive, or one store plus a
+    // dedicated exfil endpoint; a lone `curl` next to ~/.gnupg in a dotfile script stays quiet.
+    (stores >= 2 && (soft || hard)) || (stores >= 1 && hard)
+}
+
+fn contains_rootkit_or_tunnel_dropper(lower: &str) -> bool {
+    const PRELOAD_WRITES: &[&str] = &[
+        "> /etc/ld.so.preload",
+        ">/etc/ld.so.preload",
+        ">> /etc/ld.so.preload",
+        ">>/etc/ld.so.preload",
+        "tee /etc/ld.so.preload",
+        "tee -a /etc/ld.so.preload",
+    ];
+    if PRELOAD_WRITES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    if lower.contains("gcc")
+        && lower.contains("-shared")
+        && lower.contains("-fpic")
+        && (lower.contains("/tmp/") || lower.contains("/dev/shm/") || lower.contains("/var/tmp/"))
+    {
+        return true;
+    }
+    lower.contains("gs-netcat") || lower.contains("gsocket.io")
+}
+
+fn contains_systemd_user_implant(lower: &str) -> bool {
+    if !lower.contains("[service]") {
+        return false;
+    }
+    for line in lower.lines() {
+        let Some(value) = line.trim().strip_prefix("execstart=") else {
+            continue;
+        };
+        let value = value.trim_start_matches(['-', '@', '+', '!', ':']);
+        let first = value.split_whitespace().next().unwrap_or("");
+        if has_temp_prefix(first) || first.contains("memfd:") {
+            return true;
+        }
+        let hidden_file = Path::new(first)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(|n| n.starts_with('.'))
+            .unwrap_or(false);
+        if first.starts_with("/home/") && hidden_file {
+            return true;
+        }
+    }
+    false
 }

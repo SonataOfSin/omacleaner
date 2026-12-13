@@ -18,7 +18,7 @@ pub use analyzer::{
 pub use antivirus::{
     AntivirusEngine, AvScanProgress, AvScanReport, AvScanScope, CustomSignature, QuarantineRecord,
     RecommendedAction, ThreatCategory, ThreatFinding, ThreatSeverity, compute_file_sha256,
-    compute_sha256_hex,
+    compute_sha256_hex, compute_shannon_entropy,
 };
 pub use cleaners::{
     format_bytes, CategoryId, CategoryScanResult, CleanExecutionReport, CleanProgress,

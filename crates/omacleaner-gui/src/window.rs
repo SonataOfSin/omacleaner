@@ -457,9 +457,9 @@ impl OmaCleanerApp {
         av_score_pill.set_halign(gtk4::Align::End);
         av_score_pill.add_css_class("oma-pill-muted");
         let av_engine_pill = gtk4::Label::new(Some(if env_info.has_clamscan {
-            "Engine: Native Rust + ClamAV"
+            "7 protection layers (incl. ClamAV)"
         } else {
-            "Engine: Native Rust SHA-256 + Heuristics"
+            "6 protection layers active"
         }));
         av_engine_pill.set_halign(gtk4::Align::End);
         av_engine_pill.add_css_class("oma-pill-accent");
@@ -2661,19 +2661,21 @@ fn populate_antivirus_view(
         report.duration_ms
     ));
     av_status_lbl.set_text(&format!(
-        "{}  •  Scope: {}  •  {} files ({}) & {} processes scanned in {} ms",
+        "{}  •  Scope: {}  •  {} files ({}), {} processes & {} network sockets scanned in {} ms\nActive protection layers: {}",
         report.status_headline,
         report.scope_label,
         report.files_scanned,
         format_bytes(report.bytes_scanned),
         report.processes_scanned,
-        report.duration_ms
+        report.network_sockets_scanned,
+        report.duration_ms,
+        report.active_engines.join(" • ")
     ));
-    av_engine_pill.set_text(if report.clamav_used {
-        "Engine: Native Rust + ClamAV Active"
-    } else {
-        "Engine: Native Rust SHA-256 + Heuristics"
-    });
+    av_engine_pill.set_text(&format!(
+        "{} protection layers active",
+        report.active_engines.len()
+    ));
+    av_engine_pill.set_tooltip_text(Some(&report.active_engines.join("\n")));
 
     let has_quarantinable = report.findings.iter().any(|f| f.can_quarantine);
     let has_fixable_perms = report.findings.iter().any(|f| f.can_fix_permission);

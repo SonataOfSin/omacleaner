@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "io.github.sonataofsin.omacleaner",
   "name": "OmaCleaner",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "author": "SonataOfSin",
   "license": "MIT",
   "description": "System cleaner, cache recovery, storage optimizer, and Linux antivirus shield bar widget & GTK4 app for Omarchy Linux.",

@@ -81,6 +81,9 @@ enum Commands {
         /// Update ClamAV definitions (freshclam) or verify built-in native signatures
         #[arg(long)]
         update_defs: bool,
+        /// Add a custom threat signature as SHA256:NAME (stored in ~/.local/share/omacleaner/signatures.json)
+        #[arg(long, value_name = "SHA256:NAME")]
+        add_signature: Option<String>,
     },
     /// List startup applications and active background services
     Startup,
@@ -366,8 +369,22 @@ fn main() -> Result<()> {
             restore,
             delete_quarantine,
             update_defs,
+            add_signature,
         } => {
             let av = AntivirusEngine::new(paths);
+
+            if let Some(spec) = add_signature {
+                let Some((hash, name)) = spec.split_once(':') else {
+                    bail!("--add-signature expects SHA256:NAME, e.g. --add-signature <64-hex>:Trojan.Example");
+                };
+                let sig = av.add_custom_signature(hash, name, omacleaner_core::ThreatSeverity::High)?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&sig)?);
+                } else {
+                    println!("Added custom signature '{}' ({})", sig.name, sig.sha256);
+                }
+                return Ok(());
+            }
 
             if update_defs {
                 let msg = av.update_definitions()?;
@@ -488,12 +505,14 @@ fn main() -> Result<()> {
                     report.security_score, report.status_headline
                 );
                 println!(
-                    "Telemetry      : {} files ({}) | {} processes | ClamAV={}",
+                    "Telemetry      : {} files ({}) | {} processes | {} network sockets | ClamAV={}",
                     report.files_scanned,
                     format_bytes(report.bytes_scanned),
                     report.processes_scanned,
+                    report.network_sockets_scanned,
                     report.clamav_used
                 );
+                println!("Active Engines : {}", report.active_engines.join(" • "));
                 if report.findings.is_empty() {
                     println!("No threats or permission vulnerabilities detected.");
                 } else {
