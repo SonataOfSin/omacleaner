@@ -1,39 +1,36 @@
-# Maintainer: OmaCleaner Contributors <maintainers@omarchy.org>
+# Maintainer: SonataOfSin <https://github.com/SonataOfSin>
 pkgname=omacleaner
-pkgver=0.3.0
+pkgver=0.4.0
 pkgrel=1
-pkgdesc="Native system cleaner, storage analyzer, optimizer, and antivirus shield designed for Omarchy Linux"
+pkgdesc="Native system cleaner, storage analyzer, optimizer, and 8-layer AV/EDR shield designed for Omarchy Linux"
 arch=('x86_64' 'aarch64')
 url="https://github.com/SonataOfSin/omacleaner"
 license=('MIT')
-depends=('gtk4' 'libadwaita' 'polkit' 'systemd')
+depends=('cairo' 'glib2' 'glibc' 'gtk4' 'libadwaita' 'libgcc' 'pango' 'polkit' 'systemd')
 optdepends=(
     'pacman-contrib: official paccache utility for Pacman archive pruning'
     'flatpak: unused Flatpak runtime detection and cleanup'
     'clamav: optional external malware signature scanning alongside native Rust engine'
+    'libnotify: desktop alerts when scheduled maintenance detects high/critical threats'
 )
 makedepends=('cargo' 'pkgconf')
 source=()
 
 build() {
     cd "$startdir/.."
+    export RUSTUP_TOOLCHAIN=stable
     export CARGO_TARGET_DIR=target
     cargo build --release --locked --workspace
 }
 
 check() {
     cd "$startdir/.."
+    export RUSTUP_TOOLCHAIN=stable
+    export CARGO_TARGET_DIR=target
     cargo test --release --locked -p omacleaner-core
 }
 
 package() {
     cd "$startdir/.."
-    install -Dm755 "target/release/omacleaner" "$pkgdir/usr/bin/omacleaner"
-    install -Dm755 "target/release/omacleaner-cli" "$pkgdir/usr/bin/omacleaner-cli"
-    install -Dm644 "packaging/org.omarchy.OmaCleaner.desktop" \
-        "$pkgdir/usr/share/applications/org.omarchy.OmaCleaner.desktop"
-    install -Dm644 "packaging/org.omarchy.OmaCleaner.svg" \
-        "$pkgdir/usr/share/icons/hicolor/scalable/apps/org.omarchy.OmaCleaner.svg"
-    install -Dm644 "packaging/org.omarchy.omacleaner.policy" \
-        "$pkgdir/usr/share/polkit-1/actions/org.omarchy.omacleaner.policy"
+    make -o release install-files DESTDIR="$pkgdir" PREFIX=/usr
 }

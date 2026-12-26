@@ -129,16 +129,26 @@ impl ThemePalette {
             Self::catppuccin_mocha(),
             Self::kanagawa(),
             Self::nord(),
+            Self::rose_pine(),
+            Self::gruvbox_dark(),
+            Self::everforest(),
         ]
     }
 
     pub fn preset(id: &str) -> Option<Self> {
         match id.to_ascii_lowercase().as_str() {
-            "tokyo-night" | "tokyo_night" | "Tokyo Night" => Some(Self::tokyo_night()),
-            "matte-black" | "matte_black" | "Matte Black" => Some(Self::matte_black()),
-            "catppuccin" | "catppuccin-mocha" => Some(Self::catppuccin_mocha()),
+            "tokyo-night" | "tokyo_night" | "tokyo night" => Some(Self::tokyo_night()),
+            "matte-black" | "matte_black" | "matte black" => Some(Self::matte_black()),
+            "catppuccin" | "catppuccin-mocha" | "catppuccin mocha" => {
+                Some(Self::catppuccin_mocha())
+            }
             "kanagawa" => Some(Self::kanagawa()),
             "nord" => Some(Self::nord()),
+            "rose-pine" | "rose_pine" | "rose pine" => Some(Self::rose_pine()),
+            "gruvbox" | "gruvbox-dark" | "gruvbox_dark" | "gruvbox dark" => {
+                Some(Self::gruvbox_dark())
+            }
+            "everforest" => Some(Self::everforest()),
             _ => None,
         }
     }
@@ -230,6 +240,60 @@ impl ThemePalette {
             warning: "#ebcb8b".to_string(),
             danger: "#bf616a".to_string(),
             info: "#81a1c1".to_string(),
+        }
+    }
+
+    pub fn rose_pine() -> Self {
+        Self {
+            name: "Rose Pine".to_string(),
+            is_live_omarchy: false,
+            background: "#191724".to_string(),
+            surface: "#1f1d2e".to_string(),
+            surface_elevated: "#26233a".to_string(),
+            border: "#403d52".to_string(),
+            foreground: "#e0def4".to_string(),
+            muted_foreground: "#908caa".to_string(),
+            accent: "#c4a7e7".to_string(),
+            success: "#9ccfd8".to_string(),
+            warning: "#f6c177".to_string(),
+            danger: "#eb6f92".to_string(),
+            info: "#31748f".to_string(),
+        }
+    }
+
+    pub fn gruvbox_dark() -> Self {
+        Self {
+            name: "Gruvbox Dark".to_string(),
+            is_live_omarchy: false,
+            background: "#1d2021".to_string(),
+            surface: "#282828".to_string(),
+            surface_elevated: "#32302f".to_string(),
+            border: "#504945".to_string(),
+            foreground: "#ebdbb2".to_string(),
+            muted_foreground: "#a89984".to_string(),
+            accent: "#fabd2f".to_string(),
+            success: "#b8bb26".to_string(),
+            warning: "#fe8019".to_string(),
+            danger: "#fb4934".to_string(),
+            info: "#83a598".to_string(),
+        }
+    }
+
+    pub fn everforest() -> Self {
+        Self {
+            name: "Everforest".to_string(),
+            is_live_omarchy: false,
+            background: "#1e2326".to_string(),
+            surface: "#272e33".to_string(),
+            surface_elevated: "#2e383c".to_string(),
+            border: "#414b50".to_string(),
+            foreground: "#d3c6aa".to_string(),
+            muted_foreground: "#859289".to_string(),
+            accent: "#a7c080".to_string(),
+            success: "#83c092".to_string(),
+            warning: "#dbbc7f".to_string(),
+            danger: "#e67e80".to_string(),
+            info: "#7fbbb3".to_string(),
         }
     }
 

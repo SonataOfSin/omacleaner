@@ -1,0 +1,43 @@
+# Maintainer: SonataOfSin <https://github.com/SonataOfSin>
+pkgname=omacleaner
+pkgver=0.4.0
+pkgrel=1
+pkgdesc="Native system cleaner, storage analyzer, optimizer, and 8-layer AV/EDR shield for Omarchy Linux"
+arch=('x86_64' 'aarch64')
+url="https://github.com/SonataOfSin/omacleaner"
+license=('MIT')
+depends=('cairo' 'glib2' 'glibc' 'gtk4' 'libadwaita' 'libgcc' 'pango' 'polkit' 'systemd')
+makedepends=('cargo' 'pkgconf')
+optdepends=(
+  'pacman-contrib: official paccache utility for Pacman archive pruning'
+  'flatpak: unused Flatpak runtime detection and cleanup'
+  'clamav: optional external malware signature scanning alongside native Rust engine'
+  'libnotify: desktop alerts when scheduled maintenance detects high/critical threats'
+)
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('FILL_WITH_UPDPKGSUMS_AFTER_RELEASE_TAG')
+
+prepare() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  cargo fetch --locked --target "$(rustc -vV | sed -n 's/^host: //p')"
+}
+
+build() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo build --frozen --release --workspace
+}
+
+check() {
+  cd "$pkgname-$pkgver"
+  export RUSTUP_TOOLCHAIN=stable
+  export CARGO_TARGET_DIR=target
+  cargo test --frozen --release -p omacleaner-core
+}
+
+package() {
+  cd "$pkgname-$pkgver"
+  make -o release install-files DESTDIR="$pkgdir" PREFIX=/usr
+}

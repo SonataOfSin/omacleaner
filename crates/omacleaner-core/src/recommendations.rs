@@ -244,6 +244,45 @@ impl RecommendationEngine {
                         action_label: "Clear Temp Files".to_string(),
                     });
                 }
+                CategoryId::DeveloperCaches if cat.reclaimable_bytes >= 30 * 1024 * 1024 => {
+                    recs.push(CleanupRecommendation {
+                        severity: RecommendationSeverity::Medium,
+                        headline: format!(
+                            "Developer toolchain archives (Cargo / npm / Bun / Gradle) hold {human}."
+                        ),
+                        explanation: "Downloaded package tarballs in ~/.cargo/registry/cache and ~/.npm/_cacache are safe to prune without affecting installed binaries or auth tokens."
+                            .to_string(),
+                        potential_savings_bytes: cat.reclaimable_bytes,
+                        related_category: Some(CategoryId::DeveloperCaches),
+                        action_label: "Clean Dev Caches".to_string(),
+                    });
+                }
+                CategoryId::SystemdCoredumps if cat.reclaimable_bytes >= 10 * 1024 * 1024 => {
+                    recs.push(CleanupRecommendation {
+                        severity: RecommendationSeverity::Medium,
+                        headline: format!(
+                            "Systemd crash coredumps are consuming {human} in /var/lib/systemd/coredump."
+                        ),
+                        explanation: "Old compressed process crash dumps can be pruned once debugging is no longer needed."
+                            .to_string(),
+                        potential_savings_bytes: cat.reclaimable_bytes,
+                        related_category: Some(CategoryId::SystemdCoredumps),
+                        action_label: "Clean Coredumps".to_string(),
+                    });
+                }
+                CategoryId::ContainerCache if cat.reclaimable_bytes >= 50 * 1024 * 1024 => {
+                    recs.push(CleanupRecommendation {
+                        severity: RecommendationSeverity::Medium,
+                        headline: format!(
+                            "Container engines hold {human} in dangling layers and BuildKit cache."
+                        ),
+                        explanation: "Prunes untagged dangling Podman images and Docker build cache without touching containers or volumes."
+                            .to_string(),
+                        potential_savings_bytes: cat.reclaimable_bytes,
+                        related_category: Some(CategoryId::ContainerCache),
+                        action_label: "Prune Containers".to_string(),
+                    });
+                }
                 _ => {}
             }
         }
@@ -261,6 +300,41 @@ impl RecommendationEngine {
                     explanation: "Inspect the Disk Analyzer tab to review unusually large files in ~/Downloads or build artifacts."
                         .to_string(),
                     potential_savings_bytes: 0,
+                    related_category: None,
+                    action_label: "Open Disk Analyzer".to_string(),
+                });
+            }
+            if disk_report.total_stale_build_bytes >= 50 * 1024 * 1024 {
+                recs.push(CleanupRecommendation {
+                    severity: RecommendationSeverity::Medium,
+                    headline: format!(
+                        "{} stale project build director{} ({}) found across inactive projects.",
+                        disk_report.stale_build_artifacts.len(),
+                        if disk_report.stale_build_artifacts.len() == 1 {
+                            "y"
+                        } else {
+                            "ies"
+                        },
+                        format_bytes(disk_report.total_stale_build_bytes)
+                    ),
+                    explanation: "Open Disk Analyzer to inspect inactive target/, node_modules/, or build/ trees and reclaim space without touching source code."
+                        .to_string(),
+                    potential_savings_bytes: disk_report.total_stale_build_bytes,
+                    related_category: None,
+                    action_label: "Open Disk Analyzer".to_string(),
+                });
+            }
+            if disk_report.total_duplicate_wasted_bytes >= 25 * 1024 * 1024 {
+                recs.push(CleanupRecommendation {
+                    severity: RecommendationSeverity::Tip,
+                    headline: format!(
+                        "{} duplicate file group(s) are wasting {} of identical data.",
+                        disk_report.duplicate_groups.len(),
+                        format_bytes(disk_report.total_duplicate_wasted_bytes)
+                    ),
+                    explanation: "Verified byte-for-byte via SHA-256. Review copies in Disk Analyzer and move redundant duplicates to Trash safely."
+                        .to_string(),
+                    potential_savings_bytes: disk_report.total_duplicate_wasted_bytes,
                     related_category: None,
                     action_label: "Open Disk Analyzer".to_string(),
                 });

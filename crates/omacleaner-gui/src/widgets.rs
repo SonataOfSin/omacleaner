@@ -325,6 +325,170 @@ impl SegmentedStorageBar {
     }
 }
 
+#[derive(Clone)]
+struct ShieldRingState {
+    target_score: u8,
+    displayed_score: f64,
+    layers_count: usize,
+    threat_count: usize,
+    palette: ThemePalette,
+}
+
+/// Custom Cairo radial 0-100 Security Shield gauge with dynamic threat-level coloring.
+#[derive(Clone)]
+pub struct SecurityScoreRing {
+    pub area: gtk4::DrawingArea,
+    state: Rc<RefCell<ShieldRingState>>,
+}
+
+impl SecurityScoreRing {
+    pub fn new(palette: ThemePalette) -> Self {
+        let area = gtk4::DrawingArea::builder()
+            .content_width(148)
+            .content_height(148)
+            .halign(gtk4::Align::Center)
+            .valign(gtk4::Align::Center)
+            .build();
+
+        let state = Rc::new(RefCell::new(ShieldRingState {
+            target_score: 100,
+            displayed_score: 100.0,
+            layers_count: 8,
+            threat_count: 0,
+            palette,
+        }));
+
+        let draw_state = state.clone();
+        area.set_draw_func(move |_area, cr, width, height| {
+            let st = draw_state.borrow();
+            let w = width as f64;
+            let h = height as f64;
+            let cx = w / 2.0;
+            let cy = h / 2.0;
+            let radius = (w.min(h) / 2.0) - 14.0;
+
+            let start_angle = 0.75 * PI;
+            let sweep_full = 1.5 * PI;
+
+            let (br, bg, bb) = ThemePalette::parse_rgb(&st.palette.border);
+            cr.set_source_rgba(br, bg, bb, 0.55);
+            cr.set_line_width(10.0);
+            cr.set_line_cap(gtk4::cairo::LineCap::Round);
+            cr.arc(cx, cy, radius, start_angle, start_angle + sweep_full);
+            let _ = cr.stroke();
+
+            let ratio = (st.displayed_score / 100.0).clamp(0.0, 1.0);
+            let ring_hex = if st.threat_count > 0 || st.target_score < 65 {
+                &st.palette.danger
+            } else if st.target_score < 90 {
+                &st.palette.warning
+            } else {
+                &st.palette.success
+            };
+            let (rr, rg, rb) = ThemePalette::parse_rgb(ring_hex);
+
+            if ratio > 0.01 {
+                cr.set_source_rgba(rr, rg, rb, 0.20);
+                cr.set_line_width(16.0);
+                cr.arc(
+                    cx,
+                    cy,
+                    radius,
+                    start_angle,
+                    start_angle + sweep_full * ratio,
+                );
+                let _ = cr.stroke();
+
+                cr.set_source_rgb(rr, rg, rb);
+                cr.set_line_width(10.0);
+                cr.arc(
+                    cx,
+                    cy,
+                    radius,
+                    start_angle,
+                    start_angle + sweep_full * ratio,
+                );
+                let _ = cr.stroke();
+            }
+
+            let (fr, fg_c, fb) = ThemePalette::parse_rgb(&st.palette.foreground);
+            cr.set_source_rgb(fr, fg_c, fb);
+            cr.select_font_face(
+                "JetBrains Mono",
+                gtk4::cairo::FontSlant::Normal,
+                gtk4::cairo::FontWeight::Bold,
+            );
+            cr.set_font_size(24.0);
+            let score_txt = format!("{:.0}", st.displayed_score.round());
+            if let Ok(ext) = cr.text_extents(&score_txt) {
+                cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy + 1.0);
+                let _ = cr.show_text(&score_txt);
+            }
+
+            let (mr, mg, mb) = ThemePalette::parse_rgb(&st.palette.muted_foreground);
+            cr.set_source_rgba(mr, mg, mb, 0.92);
+            cr.select_font_face(
+                "Inter",
+                gtk4::cairo::FontSlant::Normal,
+                gtk4::cairo::FontWeight::Bold,
+            );
+            cr.set_font_size(9.0);
+            let sub_txt = "SHIELD / 100";
+            if let Ok(ext) = cr.text_extents(sub_txt) {
+                cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy + 18.0);
+                let _ = cr.show_text(sub_txt);
+            }
+
+            let layers_txt = format!("{} LAYERS", st.layers_count);
+            cr.set_font_size(8.5);
+            cr.set_source_rgba(mr, mg, mb, 0.72);
+            if let Ok(ext) = cr.text_extents(&layers_txt) {
+                cr.move_to(cx - ext.width() / 2.0 - ext.x_bearing(), cy + 42.0);
+                let _ = cr.show_text(&layers_txt);
+            }
+        });
+
+        Self { area, state }
+    }
+
+    pub fn set_palette(&self, palette: ThemePalette) {
+        self.state.borrow_mut().palette = palette;
+        self.area.queue_draw();
+    }
+
+    pub fn update_score(&self, score: u8, layers_count: usize, threat_count: usize) {
+        let start_val = {
+            let mut st = self.state.borrow_mut();
+            let prev = st.displayed_score;
+            st.target_score = score;
+            st.layers_count = layers_count;
+            st.threat_count = threat_count;
+            prev
+        };
+        let target_val = score as f64;
+        let state_ref = self.state.clone();
+        let area_ref = self.area.clone();
+        let step = Rc::new(RefCell::new(0u32));
+        const TOTAL_STEPS: u32 = 18;
+
+        glib::timeout_add_local(std::time::Duration::from_millis(16), move || {
+            let mut s = step.borrow_mut();
+            *s += 1;
+            let t = (*s as f64 / TOTAL_STEPS as f64).clamp(0.0, 1.0);
+            let eased = 1.0 - (1.0 - t).powi(3);
+            state_ref.borrow_mut().displayed_score = start_val + (target_val - start_val) * eased;
+            area_ref.queue_draw();
+
+            if *s >= TOTAL_STEPS {
+                state_ref.borrow_mut().displayed_score = target_val;
+                glib::ControlFlow::Break
+            } else {
+                glib::ControlFlow::Continue
+            }
+        });
+    }
+}
+
 fn rounded_rect(cr: &gtk4::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
     let radius = r.min(w / 2.0).min(h / 2.0);
     cr.new_sub_path();

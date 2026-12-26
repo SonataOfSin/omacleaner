@@ -62,10 +62,34 @@ pub struct AppConfig {
     /// SHA-256 hex digests explicitly trusted by the user (excluded from threat detections).
     #[serde(default)]
     pub trusted_sha256_hashes: BTreeSet<String>,
+    /// Minimum age in days before systemd core dumps in `/var/lib/systemd/coredump` are pruned (0 = prune all archived dumps).
+    #[serde(default = "default_coredump_days")]
+    pub coredump_min_age_days: u64,
+    /// Minimum age in days since last project modification before build output directories (`target/`, `node_modules/`, etc.) are flagged as stale.
+    #[serde(default = "default_stale_build_days")]
+    pub stale_build_min_age_days: u64,
+    /// Minimum file size in megabytes for exact SHA-256 duplicate file detection.
+    #[serde(default = "default_duplicate_min_mb")]
+    pub duplicate_min_size_mb: u64,
+    /// User-specified path prefixes or package names excluded from cleanup.
+    #[serde(default)]
+    pub excluded_items: BTreeSet<String>,
 }
 
 fn default_true() -> bool {
     true
+}
+
+fn default_coredump_days() -> u64 {
+    3
+}
+
+fn default_stale_build_days() -> u64 {
+    14
+}
+
+fn default_duplicate_min_mb() -> u64 {
+    5
 }
 
 impl Default for AppConfig {
@@ -75,16 +99,20 @@ impl Default for AppConfig {
         auto_clean.insert(CategoryId::TempFiles);
         auto_clean.insert(CategoryId::UserAppCache);
         auto_clean.insert(CategoryId::AurCache);
+        auto_clean.insert(CategoryId::DeveloperCaches);
 
         let mut selected = BTreeSet::new();
         selected.insert(CategoryId::PacmanCache);
         selected.insert(CategoryId::AurCache);
         selected.insert(CategoryId::UserAppCache);
+        selected.insert(CategoryId::DeveloperCaches);
         selected.insert(CategoryId::BrowserCache);
         selected.insert(CategoryId::Thumbnails);
         selected.insert(CategoryId::TempFiles);
         selected.insert(CategoryId::SystemdJournal);
+        selected.insert(CategoryId::SystemdCoredumps);
         selected.insert(CategoryId::FlatpakUnused);
+        selected.insert(CategoryId::ContainerCache);
 
         Self {
             pacman_keep_versions: 2,
@@ -99,6 +127,10 @@ impl Default for AppConfig {
             av_use_clamav_when_available: true,
             av_auto_scan_on_maintenance: true,
             trusted_sha256_hashes: BTreeSet::new(),
+            coredump_min_age_days: 3,
+            stale_build_min_age_days: 14,
+            duplicate_min_size_mb: 5,
+            excluded_items: BTreeSet::new(),
         }
     }
 }
@@ -130,6 +162,29 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Returns true if a candidate path or package label matches any user exclusion rule.
+    pub fn is_excluded(&self, label: &str, path: Option<&std::path::Path>) -> bool {
+        if self.excluded_items.is_empty() {
+            return false;
+        }
+        for rule in &self.excluded_items {
+            let r = rule.trim();
+            if r.is_empty() {
+                continue;
+            }
+            if label.eq_ignore_ascii_case(r) {
+                return true;
+            }
+            if let Some(p) = path {
+                let p_str = p.to_string_lossy();
+                if p_str == r || p.starts_with(r) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Enforces safety bounds on configuration values (e.g., never allowing confirmation-required
     /// categories in unattended auto-maintenance, keeping at least 1 Pacman package version, etc.).
     pub fn sanitize(&mut self) {
@@ -137,6 +192,9 @@ impl AppConfig {
         self.journal_max_size_mb = self.journal_max_size_mb.clamp(50, 10_240);
         self.temp_file_min_age_hours = self.temp_file_min_age_hours.clamp(1, 720);
         self.large_file_threshold_mb = self.large_file_threshold_mb.clamp(10, 10_240);
+        self.coredump_min_age_days = self.coredump_min_age_days.clamp(0, 365);
+        self.stale_build_min_age_days = self.stale_build_min_age_days.clamp(1, 365);
+        self.duplicate_min_size_mb = self.duplicate_min_size_mb.clamp(1, 10_240);
 
         // Never allow confirmation-gated categories in unattended automatic maintenance!
         self.auto_clean_categories

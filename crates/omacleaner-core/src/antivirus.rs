@@ -63,6 +63,7 @@ pub enum ThreatCategory {
     SuspiciousNetworkSocket,
     SuspiciousProcess,
     InsecurePermission,
+    IntegrityBaselineDrift,
     ClamAvDetection,
 }
 
@@ -81,6 +82,7 @@ impl ThreatCategory {
             ThreatCategory::SuspiciousNetworkSocket => "Suspicious C2 / Miner Network Socket",
             ThreatCategory::SuspiciousProcess => "Suspicious Running Process",
             ThreatCategory::InsecurePermission => "Security Hardening Issue",
+            ThreatCategory::IntegrityBaselineDrift => "File Integrity Baseline Drift",
             ThreatCategory::ClamAvDetection => "ClamAV Signature Match",
         }
     }
@@ -174,6 +176,37 @@ pub struct CustomSignature {
     pub severity: ThreatSeverity,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineFileRecord {
+    pub path: PathBuf,
+    pub present: bool,
+    pub sha256: Option<String>,
+    pub size_bytes: u64,
+    pub mode: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IntegrityBaseline {
+    pub created_at: DateTime<Utc>,
+    pub files: Vec<BaselineFileRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineDriftItem {
+    pub path: PathBuf,
+    pub change_kind: String, // "modified", "created", "deleted", "permissions_changed"
+    pub detail: String,
+    pub is_critical_surface: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BaselineVerificationReport {
+    pub baseline_created_at: DateTime<Utc>,
+    pub checked_files: usize,
+    pub intact: bool,
+    pub drifts: Vec<BaselineDriftItem>,
+}
+
 pub struct AntivirusEngine {
     pub paths: SystemPaths,
     pub env: EnvironmentInfo,
@@ -201,10 +234,10 @@ impl AntivirusEngine {
         let sig_db = self.load_signature_database();
         let targets = self.resolve_scan_targets(&scope);
 
-        // Total steps: file targets + process scan + network socket scan + integrity audit + optional clamav
+        // Total steps: file targets + process scan + network socket scan + integrity audit + persistence audit + optional clamav
         let use_clamav =
             !self.paths.is_sandboxed && self.env.has_clamscan && config.av_use_clamav_when_available;
-        let total_areas = targets.len() + 3 + usize::from(use_clamav);
+        let total_areas = targets.len() + 4 + usize::from(use_clamav);
 
         on_progress(AvScanProgress::Started { total_areas });
 
@@ -313,12 +346,13 @@ impl AntivirusEngine {
             }
         }
 
-        // Rootkit, SUID & Permission Integrity Audit
+        // Rootkit, SUID, Permissions & File Integrity Baseline Audit
         let perm_step = targets.len() + 3;
         on_progress(AvScanProgress::ScanningArea {
             index: perm_step,
             total: total_areas,
-            area: "Auditing rootkit preloads, SUID anomalies, SSH, GPG & hook permissions".to_string(),
+            area: "Auditing rootkit preloads, SUID anomalies, SSH/GPG permissions & integrity baseline"
+                .to_string(),
         });
         for f in self.audit_permissions() {
             let key = format!(
@@ -328,6 +362,41 @@ impl AntivirusEngine {
                     .as_ref()
                     .map(|p| p.display().to_string())
                     .unwrap_or_default()
+            );
+            if seen_keys.insert(key) {
+                findings.push(f);
+            }
+        }
+        for f in self.audit_integrity_baseline_findings() {
+            let key = format!(
+                "{}:{}",
+                f.signature_name,
+                f.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_default()
+            );
+            if seen_keys.insert(key) {
+                findings.push(f);
+            }
+        }
+
+        // Persistence, Cron, environment.d, SSH authorized_keys, Git-Hook & Desktop Launcher Audit
+        let persist_step = targets.len() + 4;
+        on_progress(AvScanProgress::ScanningArea {
+            index: persist_step,
+            total: total_areas,
+            area: "Auditing cron, environment.d, SSH forced-commands, git hooks & desktop launchers"
+                .to_string(),
+        });
+        for f in self.audit_persistence_surfaces(config) {
+            let key = format!(
+                "{}:{}",
+                f.signature_name,
+                f.path
+                    .as_ref()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| f.title.clone())
             );
             if seen_keys.insert(key) {
                 findings.push(f);
@@ -848,7 +917,7 @@ impl AntivirusEngine {
                     findings.push(ThreatFinding {
                         id: format!(
                             "heur-{}",
-                            hash.as_deref().unwrap_or("00000000")[..10].to_string()
+                            &hash.as_deref().unwrap_or("00000000")[..10]
                         ),
                         title: format!("{} ({})", cat.label(), sig_name),
                         signature_name: sig_name.to_string(),
@@ -945,7 +1014,7 @@ impl AntivirusEngine {
                     if let Some(val) = kv.strip_prefix("LD_PRELOAD=") {
                         if val
                             .split([':', ' '])
-                            .any(|lib| is_temp_or_hidden_lib_path(lib))
+                            .any(is_temp_or_hidden_lib_path)
                         {
                             findings.push(mk_proc_finding(
                                 format!("proc-ldpre-{pid}"),
@@ -997,25 +1066,102 @@ impl AntivirusEngine {
                         ),
                     ));
                 }
+
+                // Kernel-thread name spoofing: userland binary masquerading as [kworker/...], [kthreadd], etc.
+                // Real Linux kernel threads have NO `/proc/<pid>/exe` target and empty `/proc/<pid>/cmdline`.
+                let comm_name = fs::read_to_string(proc_dir.join("comm"))
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                if let Ok(exe_target) = fs::read_link(proc_dir.join("exe")) {
+                    let exe_disp = exe_target.to_string_lossy();
+                    if is_spoofed_kernel_thread_name(&comm_name)
+                        || is_spoofed_kernel_thread_name(cmdline.trim())
+                    {
+                        findings.push(mk_proc_finding(
+                            format!("proc-kspoof-{pid}"),
+                            format!(
+                                "Userland Process Masquerading as Kernel Thread '{}' (PID {pid})",
+                                if !comm_name.is_empty() {
+                                    &comm_name
+                                } else {
+                                    cmdline.trim()
+                                }
+                            ),
+                            "Heur.Linux.KernelThreadMasquerade",
+                            ThreatSeverity::Critical,
+                            format!(
+                                "Process PID {pid} disguises its process title as a kernel worker ('{}') while actually executing a userland binary ({exe_disp}) — a hallmark of Linux coinminers and stealth implants.",
+                                if !comm_name.is_empty() { &comm_name } else { cmdline.trim() }
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            // Unauthorized ptrace injection (`TracerPid` attached to credential agents or browsers)
+            if let Ok(status_raw) = fs::read_to_string(proc_dir.join("status")) {
+                let mut comm_status = String::new();
+                let mut tracer_pid: u32 = 0;
+                for line in status_raw.lines() {
+                    if let Some(n) = line.strip_prefix("Name:") {
+                        comm_status = n.trim().to_ascii_lowercase();
+                    } else if let Some(tp) = line.strip_prefix("TracerPid:") {
+                        tracer_pid = tp.trim().parse::<u32>().unwrap_or(0);
+                    }
+                }
+                if tracer_pid > 0 && is_sensitive_ptrace_target(&comm_status) {
+                    let tracer_comm = fs::read_to_string(
+                        proc_root.join(tracer_pid.to_string()).join("comm"),
+                    )
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                    findings.push(mk_proc_finding(
+                        format!("proc-ptrace-{pid}-{tracer_pid}"),
+                        format!(
+                            "Active Ptrace Memory Attachment on '{}' (PID {pid} <- Tracer PID {tracer_pid})",
+                            comm_status
+                        ),
+                        "Heur.Linux.SuspiciousPtraceAttach",
+                        ThreatSeverity::Critical,
+                        format!(
+                            "Sensitive credential/session process '{comm_status}' (PID {pid}) is currently being traced via ptrace() by PID {tracer_pid}{} — credential dumpers use ptrace to scrape keys and session tokens from memory.",
+                            if tracer_comm.is_empty() {
+                                String::new()
+                            } else {
+                                format!(" ('{tracer_comm}')")
+                            }
+                        ),
+                    ));
+                }
             }
         }
 
         (scanned, findings)
     }
 
-    /// Parses `/proc/net/tcp` and `/proc/net/tcp6` (no external tools) and flags established
+    /// Parses `/proc/net/{tcp,tcp6,udp,udp6}` natively (no external tools), correlates socket
+    /// inodes against `/proc/<pid>/fd/*` to attribute exact owning PIDs, and flags established
     /// connections or listeners on well-known C2, backdoor, IRC-botnet and Stratum-miner ports.
     fn scan_network_sockets(&self) -> (usize, Vec<ThreatFinding>) {
-        let net_root = if self.paths.is_sandboxed {
-            self.paths.root.join("proc/net")
+        let proc_root = if self.paths.is_sandboxed {
+            self.paths.root.join("proc")
         } else {
-            PathBuf::from("/proc/net")
+            PathBuf::from("/proc")
         };
+        let net_root = proc_root.join("net");
 
+        let inode_owners = map_socket_inodes_to_pids(&proc_root);
         let mut scanned = 0usize;
         let mut findings = Vec::new();
 
-        for (file, v6) in [("tcp", false), ("tcp6", true)] {
+        for (file, v6, is_udp) in [
+            ("tcp", false, false),
+            ("tcp6", true, false),
+            ("udp", false, true),
+            ("udp6", true, true),
+        ] {
             let Ok(raw) = fs::read_to_string(net_root.join(file)) else {
                 continue;
             };
@@ -1031,37 +1177,74 @@ impl AntivirusEngine {
                 };
                 scanned += 1;
                 let state = cols[3];
+                let inode: u64 = cols.get(9).and_then(|s| s.parse().ok()).unwrap_or(0);
 
-                let flagged = match state {
-                    // ESTABLISHED outbound to a non-loopback host on a risky remote port
-                    "01" => {
-                        !is_loopback_hex(&rem_ip)
-                            && !is_unspecified_hex(&rem_ip)
-                            && is_suspicious_c2_port(rem_port)
-                    }
-                    // LISTEN on a known backdoor/C2 port exposed beyond loopback
-                    "0A" => !is_loopback_hex(&local_ip) && is_backdoor_listen_port(local_port),
-                    _ => false,
+                let is_outbound = if is_udp {
+                    // Connected UDP socket (state 01) talking to a non-loopback C2 port
+                    state == "01"
+                        && !is_loopback_hex(&rem_ip)
+                        && !is_unspecified_hex(&rem_ip)
+                        && is_suspicious_c2_port(rem_port)
+                } else {
+                    state == "01"
+                        && !is_loopback_hex(&rem_ip)
+                        && !is_unspecified_hex(&rem_ip)
+                        && is_suspicious_c2_port(rem_port)
                 };
-                if !flagged {
+                let is_listener = if is_udp {
+                    state == "07"
+                        && !is_loopback_hex(&local_ip)
+                        && is_backdoor_listen_port(local_port)
+                } else {
+                    state == "0A"
+                        && !is_loopback_hex(&local_ip)
+                        && is_backdoor_listen_port(local_port)
+                };
+
+                if !is_outbound && !is_listener {
                     continue;
                 }
 
-                let (title, desc) = if state == "01" {
+                let proto = if is_udp { "UDP" } else { "TCP" };
+                let owner = if inode > 0 {
+                    inode_owners.get(&inode)
+                } else {
+                    None
+                };
+                let owner_badge = owner
+                    .map(|(pid, comm, _)| format!(" (PID {pid} • {comm})"))
+                    .unwrap_or_default();
+                let owner_detail = owner
+                    .map(|(pid, comm, exe)| {
+                        if exe.is_empty() {
+                            format!(" Attributed directly via /proc/{pid}/fd to process '{comm}' (PID {pid}).")
+                        } else {
+                            format!(" Attributed directly via /proc/{pid}/fd to process '{comm}' (PID {pid}, exe: {exe}).")
+                        }
+                    })
+                    .unwrap_or_else(|| " Identify the owning process with `ss -tunp`.".to_string());
+
+                let (title, desc) = if is_outbound {
                     (
-                        format!("Outbound Connection to Suspicious Port {rem_port}"),
+                        format!("Outbound Connection to Suspicious Port {rem_port}{owner_badge}"),
                         format!(
-                            "An established TCP connection (local port {local_port}) is talking to remote port {rem_port}, a port commonly used by Stratum crypto-miners, IRC botnets, or reverse-shell listeners. Identify the owning process with `ss -tpn`."
+                            "An established {proto} connection (local port {local_port}) is talking to remote port {rem_port}, a port commonly used by Stratum crypto-miners, IRC botnets, or reverse-shell listeners.{owner_detail}"
                         ),
                     )
                 } else {
                     (
-                        format!("Unexpected Listener on Backdoor Port {local_port}"),
+                        format!("Unexpected Listener on Backdoor Port {local_port}{owner_badge}"),
                         format!(
-                            "A TCP socket is listening on port {local_port}, a default port for Metasploit/RAT backdoors. Identify the owning process with `ss -tlpn`."
+                            "A {proto} socket is listening on port {local_port}, a default port for Metasploit/RAT backdoors.{owner_detail}"
                         ),
                     )
                 };
+
+                let action = match owner {
+                    Some((pid, _, _)) => RecommendedAction::InspectProcess { pid: *pid },
+                    None => RecommendedAction::ReviewConfig,
+                };
+
                 findings.push(ThreatFinding {
                     id: format!("net-{file}-{local_port}-{rem_port}"),
                     title,
@@ -1072,7 +1255,7 @@ impl AntivirusEngine {
                     sha256: None,
                     size_bytes: 0,
                     description: desc,
-                    recommended_action: RecommendedAction::ReviewConfig,
+                    recommended_action: action,
                     can_quarantine: false,
                     can_fix_permission: false,
                 });
@@ -1376,7 +1559,7 @@ impl AntivirusEngine {
             findings.push(ThreatFinding {
                 id: format!(
                     "clam-{}",
-                    hash.as_deref().unwrap_or("00000000")[..10].to_string()
+                    &hash.as_deref().unwrap_or("00000000")[..10]
                 ),
                 title: format!("ClamAV Threat: {}", sig.trim()),
                 signature_name: sig.trim().to_string(),
@@ -1435,6 +1618,488 @@ impl AntivirusEngine {
             sig.sha256
         ));
         Ok(sig)
+    }
+
+    pub fn list_custom_signatures(&self) -> Vec<CustomSignature> {
+        self.load_custom_signatures()
+    }
+
+    pub fn remove_custom_signature(&self, sha256: &str) -> Result<bool> {
+        let hash = sha256.trim().to_ascii_lowercase();
+        let mut sigs = self.load_custom_signatures();
+        let before = sigs.len();
+        sigs.retain(|s| s.sha256.trim().to_ascii_lowercase() != hash);
+        if sigs.len() == before {
+            return Ok(false);
+        }
+        let file = self.paths.custom_signatures_file();
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&file, serde_json::to_string_pretty(&sigs)?)?;
+        let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+        let _ = self.history.append_audit_log(&format!(
+            "[{}] AV-REMOVE-SIGNATURE sha256={}",
+            Utc::now().to_rfc3339(),
+            hash
+        ));
+        Ok(true)
+    }
+
+    fn monitored_integrity_paths(&self) -> Vec<PathBuf> {
+        let mut list = vec![
+            self.paths.home.join(".ssh/authorized_keys"),
+            self.paths.home.join(".ssh/config"),
+            self.paths.home.join(".bashrc"),
+            self.paths.home.join(".zshrc"),
+            self.paths.home.join(".profile"),
+            self.paths.home.join(".bash_profile"),
+            self.paths.hypr_config_dir().join("autostart.lua"),
+            self.paths.hypr_config_dir().join("autostart.conf"),
+            self.paths.root.join("etc/ld.so.preload"),
+            self.paths.root.join("etc/hosts"),
+        ];
+        for dir in [
+            self.paths.config_dir.join("omarchy/hooks"),
+            self.paths.config_dir.join("environment.d"),
+        ] {
+            if let Ok(rd) = fs::read_dir(&dir) {
+                let mut children: Vec<PathBuf> = rd
+                    .flatten()
+                    .map(|e| e.path())
+                    .filter(|p| p.is_file())
+                    .collect();
+                children.sort();
+                list.extend(children);
+            }
+        }
+        list
+    }
+
+    /// Snapshots cryptographic SHA-256 hashes and permissions of critical user & OS persistence
+    /// surfaces into `~/.local/share/omacleaner/integrity_baseline.json` (mode `0600`).
+    pub fn save_integrity_baseline(&self) -> Result<IntegrityBaseline> {
+        let targets = self.monitored_integrity_paths();
+        let mut records = Vec::with_capacity(targets.len());
+        for p in targets {
+            if let Ok(meta) = fs::symlink_metadata(&p) {
+                if meta.file_type().is_file() {
+                    records.push(BaselineFileRecord {
+                        sha256: compute_file_sha256(&p),
+                        size_bytes: meta.len(),
+                        mode: meta.permissions().mode() & 0o7777,
+                        path: p,
+                        present: true,
+                    });
+                    continue;
+                }
+            }
+            records.push(BaselineFileRecord {
+                path: p,
+                present: false,
+                sha256: None,
+                size_bytes: 0,
+                mode: 0,
+            });
+        }
+
+        let baseline = IntegrityBaseline {
+            created_at: Utc::now(),
+            files: records,
+        };
+        let file = self.paths.integrity_baseline_file();
+        if let Some(parent) = file.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&file, serde_json::to_string_pretty(&baseline)?)?;
+        let _ = fs::set_permissions(&file, fs::Permissions::from_mode(0o600));
+        let _ = self.history.append_audit_log(&format!(
+            "[{}] AV-BASELINE-SAVED files={}",
+            Utc::now().to_rfc3339(),
+            baseline.files.len()
+        ));
+        Ok(baseline)
+    }
+
+    /// Compares live security & persistence files against a saved cryptographic baseline, if present.
+    pub fn verify_integrity_baseline(&self) -> Option<BaselineVerificationReport> {
+        let file = self.paths.integrity_baseline_file();
+        let raw = fs::read_to_string(&file).ok()?;
+        let baseline: IntegrityBaseline = serde_json::from_str(&raw).ok()?;
+
+        let mut drifts = Vec::new();
+        let mut recorded_paths = HashSet::new();
+
+        for rec in &baseline.files {
+            recorded_paths.insert(rec.path.clone());
+            let is_crit = is_high_risk_baseline_target(&rec.path, &self.paths);
+            match fs::symlink_metadata(&rec.path) {
+                Ok(meta) if meta.file_type().is_file() => {
+                    if !rec.present {
+                        drifts.push(BaselineDriftItem {
+                            path: rec.path.clone(),
+                            change_kind: "created".to_string(),
+                            detail: format!(
+                                "New sensitive file {} appeared since integrity baseline snapshot ({}).",
+                                rec.path.display(),
+                                baseline.created_at.format("%Y-%m-%d %H:%M UTC")
+                            ),
+                            is_critical_surface: is_crit,
+                        });
+                    } else {
+                        let live_hash = compute_file_sha256(&rec.path);
+                        let live_mode = meta.permissions().mode() & 0o7777;
+                        if live_hash != rec.sha256 {
+                            drifts.push(BaselineDriftItem {
+                                path: rec.path.clone(),
+                                change_kind: "modified".to_string(),
+                                detail: format!(
+                                    "SHA-256 content hash of {} changed since baseline snapshot.",
+                                    rec.path.display()
+                                ),
+                                is_critical_surface: is_crit,
+                            });
+                        } else if live_mode != rec.mode {
+                            drifts.push(BaselineDriftItem {
+                                path: rec.path.clone(),
+                                change_kind: "permissions_changed".to_string(),
+                                detail: format!(
+                                    "Permissions on {} changed from {:04o} to {:04o} since baseline.",
+                                    rec.path.display(),
+                                    rec.mode,
+                                    live_mode
+                                ),
+                                is_critical_surface: is_crit,
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    if rec.present {
+                        drifts.push(BaselineDriftItem {
+                            path: rec.path.clone(),
+                            change_kind: "deleted".to_string(),
+                            detail: format!(
+                                "Previously snapshotted file {} was removed.",
+                                rec.path.display()
+                            ),
+                            is_critical_surface: is_crit,
+                        });
+                    }
+                }
+            }
+        }
+
+        // Also detect newly dropped files inside `~/.config/omarchy/hooks` or `~/.config/environment.d`
+        for p in self.monitored_integrity_paths() {
+            if !recorded_paths.contains(&p) && p.is_file() {
+                let is_crit = is_high_risk_baseline_target(&p, &self.paths);
+                drifts.push(BaselineDriftItem {
+                    detail: format!(
+                        "New persistence hook/config {} was added after baseline snapshot.",
+                        p.display()
+                    ),
+                    path: p,
+                    change_kind: "created".to_string(),
+                    is_critical_surface: is_crit,
+                });
+            }
+        }
+
+        Some(BaselineVerificationReport {
+            baseline_created_at: baseline.created_at,
+            checked_files: baseline.files.len().max(recorded_paths.len()),
+            intact: drifts.is_empty(),
+            drifts,
+        })
+    }
+
+    fn audit_integrity_baseline_findings(&self) -> Vec<ThreatFinding> {
+        let Some(rep) = self.verify_integrity_baseline() else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        for d in rep.drifts {
+            if d.change_kind == "deleted" && !d.is_critical_surface {
+                continue;
+            }
+            let sev = if d.is_critical_surface {
+                ThreatSeverity::High
+            } else {
+                ThreatSeverity::Medium
+            };
+            let fname = d
+                .path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("config");
+            out.push(ThreatFinding {
+                id: format!("baseline-{}-{}", d.change_kind, fname),
+                title: format!("Integrity Baseline Drift: {} ({})", fname, d.change_kind),
+                signature_name: "Integrity.Linux.BaselineTamper".to_string(),
+                category: ThreatCategory::IntegrityBaselineDrift,
+                severity: sev,
+                size_bytes: fs::symlink_metadata(&d.path).map(|m| m.len()).unwrap_or(0),
+                sha256: compute_file_sha256(&d.path),
+                path: Some(d.path),
+                description: format!(
+                    "{} Re-seal the baseline once you confirm this edit was intentional.",
+                    d.detail
+                ),
+                recommended_action: RecommendedAction::ReviewConfig,
+                can_quarantine: false,
+                can_fix_permission: false,
+            });
+        }
+        out
+    }
+
+    /// Layer 8: Audits Linux & Omarchy persistence surfaces that attackers abuse outside standard scan trees:
+    /// - `~/.config/environment.d/*.conf` (`LD_PRELOAD`, `PROMPT_COMMAND`, `BASH_ENV` hijacks)
+    /// - User crontabs (`var/spool/cron/*`, `~/.config/cron/*`)
+    /// - SSH `~/.ssh/authorized_keys` forced-command (`command="..."`) backdoors
+    /// - Poisoned executable `.git/hooks/*` inside Downloads/Desktop/Projects (skipped by generic `.git` dir filter)
+    /// - Malicious `.desktop` launchers in `~/Desktop` and `~/.local/share/applications`
+    fn audit_persistence_surfaces(&self, config: &AppConfig) -> Vec<ThreatFinding> {
+        let mut findings = Vec::new();
+
+        // 1. ~/.config/environment.d/*.conf session environment hijacks
+        let env_d = self.paths.config_dir.join("environment.d");
+        if let Ok(rd) = fs::read_dir(&env_d) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.len() > MAX_HEURISTIC_FILE_BYTES {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let hash = compute_sha256_hex(raw.as_bytes());
+                if config.trusted_sha256_hashes.contains(&hash) {
+                    continue;
+                }
+                if let Some(reason) = contains_env_d_hijack(&raw) {
+                    findings.push(ThreatFinding {
+                        id: format!("envd-{}", &hash[..10]),
+                        title: "Suspicious Session Environment Injection (environment.d)".to_string(),
+                        signature_name: "Heur.Linux.EnvironmentDImplant".to_string(),
+                        category: ThreatCategory::HeuristicSuspiciousAutostart,
+                        severity: ThreatSeverity::Critical,
+                        path: Some(p),
+                        sha256: Some(hash),
+                        size_bytes: meta.len(),
+                        description: reason,
+                        recommended_action: RecommendedAction::QuarantineFile,
+                        can_quarantine: true,
+                        can_fix_permission: false,
+                    });
+                }
+            }
+        }
+
+        // 2. User Crontabs (/var/spool/cron, /var/spool/cron/crontabs, ~/.config/cron)
+        let cron_dirs = [
+            self.paths.root.join("var/spool/cron"),
+            self.paths.root.join("var/spool/cron/crontabs"),
+            self.paths.config_dir.join("cron"),
+        ];
+        for cdir in &cron_dirs {
+            let Ok(rd) = fs::read_dir(cdir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.len() > MAX_HEURISTIC_FILE_BYTES {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let hash = compute_sha256_hex(raw.as_bytes());
+                if config.trusted_sha256_hashes.contains(&hash) {
+                    continue;
+                }
+                let lower = raw.to_ascii_lowercase();
+                if contains_reverse_shell(&lower)
+                    || contains_obfuscated_dropper(&lower)
+                    || contains_stratum_or_miner(&lower)
+                    || lower.contains("/dev/shm/")
+                    || lower.contains("/tmp/.")
+                {
+                    let in_home = p.starts_with(&self.paths.home);
+                    findings.push(ThreatFinding {
+                        id: format!("cron-{}", &hash[..10]),
+                        title: "Suspicious Scheduled Cron Persistence Entry".to_string(),
+                        signature_name: "Heur.Linux.CronImplant".to_string(),
+                        category: ThreatCategory::HeuristicSuspiciousAutostart,
+                        severity: ThreatSeverity::Critical,
+                        path: Some(p),
+                        sha256: Some(hash),
+                        size_bytes: meta.len(),
+                        description: "Crontab schedules a reverse shell, crypto-miner, pipe-to-shell dropper, or hidden temporary binary."
+                            .to_string(),
+                        recommended_action: if in_home {
+                            RecommendedAction::QuarantineFile
+                        } else {
+                            RecommendedAction::ReviewConfig
+                        },
+                        can_quarantine: in_home,
+                        can_fix_permission: false,
+                    });
+                }
+            }
+        }
+
+        // 3. SSH ~/.ssh/authorized_keys forced-command backdoors (`command="..." ssh-ed25519 ...`)
+        let auth_keys = self.paths.home.join(".ssh/authorized_keys");
+        if let Ok(raw) = fs::read_to_string(&auth_keys) {
+            let hash = compute_sha256_hex(raw.as_bytes());
+            if !config.trusted_sha256_hashes.contains(&hash) {
+                if let Some(bad_cmd) = contains_ssh_forced_cmd_backdoor(&raw) {
+                    findings.push(ThreatFinding {
+                        id: format!("ssh-authcmd-{}", &hash[..10]),
+                        title: "Suspicious Forced-Command in ~/.ssh/authorized_keys".to_string(),
+                        signature_name: "Heur.Linux.SshAuthorizedKeysBackdoor".to_string(),
+                        category: ThreatCategory::HeuristicSuspiciousAutostart,
+                        severity: ThreatSeverity::Critical,
+                        path: Some(auth_keys.clone()),
+                        sha256: Some(hash),
+                        size_bytes: raw.len() as u64,
+                        description: format!(
+                            "~/.ssh/authorized_keys contains a key option executing a suspicious command ({bad_cmd}). Attackers add forced-command keys to maintain covert SSH backdoor access."
+                        ),
+                        recommended_action: RecommendedAction::ReviewConfig,
+                        can_quarantine: false,
+                        can_fix_permission: false,
+                    });
+                }
+            }
+        }
+
+        // 4. Poisoned executable `.git/hooks/*` in user project & download directories
+        let repo_parents = [
+            self.paths.home.join("Downloads"),
+            self.paths.home.join("Desktop"),
+            self.paths.home.join("Projects"),
+            self.paths.home.join("Code"),
+            self.paths.home.join("Repos"),
+            self.paths.home.join("Work"),
+        ];
+        for parent in &repo_parents {
+            if !parent.is_dir() {
+                continue;
+            }
+            for entry in WalkDir::new(parent)
+                .follow_links(false)
+                .max_depth(3)
+                .into_iter()
+                .flatten()
+                .take(4_000)
+            {
+                let p = entry.path();
+                if p.file_name().and_then(|s| s.to_str()) != Some(".git") || !p.is_dir() {
+                    continue;
+                }
+                let hooks_dir = p.join("hooks");
+                let Ok(hrd) = fs::read_dir(&hooks_dir) else {
+                    continue;
+                };
+                for hook_entry in hrd.flatten() {
+                    let hp = hook_entry.path();
+                    let Some(hname) = hp.file_name().and_then(|s| s.to_str()).map(str::to_string)
+                    else {
+                        continue;
+                    };
+                    if hname.ends_with(".sample") {
+                        continue;
+                    }
+                    let Ok(hmeta) = fs::symlink_metadata(&hp) else {
+                        continue;
+                    };
+                    if !hmeta.file_type().is_file() || hmeta.len() > MAX_HEURISTIC_FILE_BYTES {
+                        continue;
+                    }
+                    let Ok(raw) = fs::read_to_string(&hp) else {
+                        continue;
+                    };
+                    let hash = compute_sha256_hex(raw.as_bytes());
+                    if config.trusted_sha256_hashes.contains(&hash) {
+                        continue;
+                    }
+                    if let Some((sig, _cat, _sev, desc)) = analyze_script_heuristics(&raw, true) {
+                        findings.push(ThreatFinding {
+                            id: format!("githook-{}", &hash[..10]),
+                            title: format!("Poisoned Git Repository Hook ({hname})"),
+                            signature_name: "Heur.Linux.PoisonedGitHook".to_string(),
+                            category: ThreatCategory::HeuristicSuspiciousAutostart,
+                            severity: ThreatSeverity::Critical,
+                            path: Some(hp),
+                            sha256: Some(hash),
+                            size_bytes: hmeta.len(),
+                            description: format!(
+                                "Git hook '{hname}' triggers malicious payload ({sig}): {desc}"
+                            ),
+                            recommended_action: RecommendedAction::QuarantineFile,
+                            can_quarantine: true,
+                            can_fix_permission: false,
+                        });
+                    }
+                }
+            }
+        }
+
+        // 5. Malicious `.desktop` launchers in ~/Desktop and ~/.local/share/applications
+        for app_dir in [
+            self.paths.home.join("Desktop"),
+            self.paths.data_dir.join("applications"),
+        ] {
+            let Ok(rd) = fs::read_dir(&app_dir) else {
+                continue;
+            };
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) != Some("desktop") {
+                    continue;
+                }
+                let Ok(meta) = fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if !meta.file_type().is_file() || meta.len() > MAX_HEURISTIC_FILE_BYTES {
+                    continue;
+                }
+                let Ok(raw) = fs::read_to_string(&p) else {
+                    continue;
+                };
+                let hash = compute_sha256_hex(raw.as_bytes());
+                if config.trusted_sha256_hashes.contains(&hash) {
+                    continue;
+                }
+                if let Some(reason) = contains_malicious_desktop_exec(&raw) {
+                    findings.push(ThreatFinding {
+                        id: format!("desktop-{}", &hash[..10]),
+                        title: "Trojanized .desktop Application Launcher".to_string(),
+                        signature_name: "Heur.Linux.MaliciousDesktopLauncher".to_string(),
+                        category: ThreatCategory::HeuristicSuspiciousAutostart,
+                        severity: ThreatSeverity::Critical,
+                        path: Some(p),
+                        sha256: Some(hash),
+                        size_bytes: meta.len(),
+                        description: reason,
+                        recommended_action: RecommendedAction::QuarantineFile,
+                        can_quarantine: true,
+                        can_fix_permission: false,
+                    });
+                }
+            }
+        }
+
+        findings
     }
 
     fn load_custom_signatures(&self) -> Vec<CustomSignature> {
@@ -1909,13 +2574,15 @@ fn bytes_to_hex(bytes: &[u8]) -> String {
 // ============================================================================
 
 /// Protection layers reported in every scan so users can see exactly what is active.
-pub const ACTIVE_ENGINE_NAMES: [&str; 6] = [
+pub const ACTIVE_ENGINE_NAMES: [&str; 8] = [
     "SHA-256 Signature DB",
     "YARA-Lite Multi-Pattern Heuristics",
     "ELF Entropy & Masquerade Inspector",
     "Fileless memfd & /proc/maps Guard",
-    "Rootkit & SUID Integrity Auditor",
-    "Live /proc/net/tcp C2 Socket Guard",
+    "Kernel-Thread Spoof & Ptrace Guard",
+    "Rootkit, SUID & Baseline Integrity Auditor",
+    "Live /proc/net Socket-to-PID C2 Guard",
+    "Persistence, Cron, Env.d & Git-Hook Auditor",
 ];
 
 const ELF_MAGIC: [u8; 4] = [0x7F, b'E', b'L', b'F'];
@@ -2171,3 +2838,189 @@ fn contains_systemd_user_implant(lower: &str) -> bool {
     }
     false
 }
+
+/// Correlates socket inodes from `/proc/<pid>/fd/*` (`socket:[12345]`) to `(pid, comm, exe_path)`.
+fn map_socket_inodes_to_pids(proc_root: &Path) -> HashMap<u64, (u32, String, String)> {
+    let mut map = HashMap::new();
+    let Ok(rd) = fs::read_dir(proc_root) else {
+        return map;
+    };
+
+    for entry in rd.flatten() {
+        let fname = entry.file_name();
+        let Some(pid_str) = fname.to_str() else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let pdir = entry.path();
+        let Ok(fds) = fs::read_dir(pdir.join("fd")) else {
+            continue;
+        };
+
+        let mut cached_identity: Option<(String, String)> = None;
+        for fd_entry in fds.flatten().take(256) {
+            let Ok(link) = fs::read_link(fd_entry.path()) else {
+                continue;
+            };
+            let s = link.to_string_lossy();
+            let inode_opt = s
+                .strip_prefix("socket:[")
+                .and_then(|r| r.strip_suffix(']'))
+                .and_then(|num| num.parse::<u64>().ok());
+            if let Some(inode) = inode_opt {
+                let (comm, exe) = cached_identity.get_or_insert_with(|| {
+                    let c = fs::read_to_string(pdir.join("comm"))
+                        .unwrap_or_else(|_| "process".to_string())
+                        .trim()
+                        .to_string();
+                    let e = fs::read_link(pdir.join("exe"))
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_default();
+                    (c, e)
+                });
+                map.entry(inode)
+                    .or_insert_with(|| (pid, comm.clone(), exe.clone()));
+            }
+        }
+    }
+    map
+}
+
+fn is_spoofed_kernel_thread_name(name: &str) -> bool {
+    let trimmed = name.trim();
+    if !(trimmed.starts_with('[') && trimmed.ends_with(']')) {
+        return false;
+    }
+    let inner = &trimmed[1..trimmed.len() - 1].to_ascii_lowercase();
+    const KERNEL_PREFIXES: &[&str] = &[
+        "kworker",
+        "kthreadd",
+        "ksoftirqd",
+        "migration",
+        "rcu_",
+        "watchdog",
+        "kauditd",
+        "kswapd",
+        "khugepaged",
+        "jbd2/",
+        "bioset",
+    ];
+    KERNEL_PREFIXES.iter().any(|p| inner.starts_with(p))
+}
+
+fn is_sensitive_ptrace_target(comm_lower: &str) -> bool {
+    matches!(
+        comm_lower,
+        "ssh-agent"
+            | "gpg-agent"
+            | "gnome-keyring-d"
+            | "gnome-keyring-daemon"
+            | "kwalletd6"
+            | "keepassxc"
+            | "1password"
+            | "bitwarden"
+            | "polkitd"
+            | "sshd"
+    )
+}
+
+fn is_high_risk_baseline_target(path: &Path, paths: &SystemPaths) -> bool {
+    path == paths.home.join(".ssh/authorized_keys")
+        || path == paths.root.join("etc/ld.so.preload")
+        || path == paths.root.join("etc/hosts")
+        || path.starts_with(paths.config_dir.join("omarchy/hooks"))
+        || path.starts_with(paths.config_dir.join("environment.d"))
+}
+
+fn contains_env_d_hijack(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if let Some(val) = lower.strip_prefix("ld_preload=") {
+            let unq = val.trim_matches('"').trim_matches('\'');
+            if unq
+                .split([':', ' '])
+                .any(is_temp_or_hidden_lib_path)
+            {
+                return Some(format!(
+                    "Session environment config injects LD_PRELOAD into a temporary or hidden shared object ({trimmed})."
+                ));
+            }
+        }
+        for key in ["prompt_command=", "bash_env=", "env="] {
+            if let Some(val) = lower.strip_prefix(key) {
+                if val.contains("/tmp/")
+                    || val.contains("/var/tmp/")
+                    || val.contains("/dev/shm/")
+                    || val.contains("curl ")
+                    || val.contains("wget ")
+                    || val.contains("base64")
+                {
+                    return Some(format!(
+                        "Session environment config sets shell execution hook ({trimmed}) invoking temporary or remote code."
+                    ));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn contains_ssh_forced_cmd_backdoor(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        let Some(idx) = lower.find("command=\"") else {
+            continue;
+        };
+        let after = &trimmed[idx + 9..];
+        let cmd_end = after.find('"').unwrap_or(after.len());
+        let cmd_val = &after[..cmd_end];
+        let cmd_low = cmd_val.to_ascii_lowercase();
+        if cmd_low.contains("/tmp/")
+            || cmd_low.contains("/var/tmp/")
+            || cmd_low.contains("/dev/shm/")
+            || contains_reverse_shell(&cmd_low)
+            || contains_obfuscated_dropper(&cmd_low)
+            || cmd_low.contains("curl ")
+            || cmd_low.contains("wget ")
+            || cmd_low.contains("socat ")
+            || cmd_low.contains("nc ")
+            || cmd_low.contains("ncat ")
+        {
+            return Some(cmd_val.chars().take(100).collect());
+        }
+    }
+    None
+}
+
+fn contains_malicious_desktop_exec(raw: &str) -> Option<String> {
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        let Some(exec_val) = trimmed.strip_prefix("Exec=") else {
+            continue;
+        };
+        let lower = exec_val.to_ascii_lowercase();
+        if lower.contains("/tmp/")
+            || lower.contains("/var/tmp/")
+            || lower.contains("/dev/shm/")
+            || contains_reverse_shell(&lower)
+            || contains_obfuscated_dropper(&lower)
+        {
+            return Some(format!(
+                ".desktop launcher Exec= runs suspicious temporary, reverse-shell, or pipe-to-shell payload: {}",
+                exec_val.chars().take(110).collect::<String>()
+            ));
+        }
+    }
+    None
+}
+

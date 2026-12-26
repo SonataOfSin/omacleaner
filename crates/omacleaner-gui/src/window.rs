@@ -1,5 +1,5 @@
 use crate::style::generate_css;
-use crate::widgets::{SegmentedStorageBar, SpaceRecoveryGauge};
+use crate::widgets::{SecurityScoreRing, SegmentedStorageBar, SpaceRecoveryGauge};
 use gtk4::gdk;
 use gtk4::gio;
 use gtk4::glib;
@@ -8,11 +8,11 @@ use libadwaita as adw;
 use omacleaner_core::{
     format_bytes, AntivirusEngine, AppConfig, AvScanProgress, AvScanReport, AvScanScope,
     BackgroundServiceInfo, CategoryId, CategoryScanResult, CleanExecutionReport, CleanProgress,
-    CleanupEngine, CleanupHistoryEntry, DiskAnalysisReport, DiskAnalyzer, EnvironmentInfo,
-    FullScanReport, HistoryStore, MaintenanceScheduler, MaintenanceStatus, QuarantineRecord,
-    RecommendationEngine, RecommendedAction, RiskLevel, ScheduleFrequency, ScanProgress,
-    StartupEntry, StartupOptimizer, SystemPaths, ThemePalette, ThreatCategory, ThreatFinding,
-    ThreatSeverity,
+    CleanupEngine, CleanupHistoryEntry, CustomSignature, DiskAnalysisReport, DiskAnalyzer,
+    DoctorCheckStatus, EnvironmentInfo, FullScanReport, HistoryStore, MaintenanceScheduler,
+    MaintenanceStatus, QuarantineRecord, RecommendationEngine, RecommendedAction, RiskLevel,
+    ScanProgress, ScheduleFrequency, StartupEntry, StartupOptimizer, SystemDoctor,
+    SystemHealthReport, SystemPaths, ThemePalette, ThreatCategory, ThreatFinding, ThreatSeverity,
 };
 use std::cell::RefCell;
 use std::collections::BTreeSet;
@@ -53,6 +53,7 @@ enum WorkerMessage {
         startup: Vec<StartupEntry>,
         services: Vec<BackgroundServiceInfo>,
     },
+    DoctorFinished(SystemHealthReport),
 }
 
 pub struct OmaCleanerApp {
@@ -100,7 +101,7 @@ impl OmaCleanerApp {
         header_title_box.append(&theme_pill);
         header.set_title_widget(Some(&header_title_box));
 
-        // Theme selector dropdown in HeaderBar
+        // Theme selector dropdown in HeaderBar (live Omarchy + 8 built-in presets)
         let theme_names = [
             "Auto (Omarchy Live)",
             "Tokyo Night",
@@ -108,6 +109,9 @@ impl OmaCleanerApp {
             "Catppuccin Mocha",
             "Kanagawa",
             "Nord",
+            "Rose Pine",
+            "Gruvbox Dark",
+            "Everforest",
         ];
         let theme_ids = [
             "auto",
@@ -116,6 +120,9 @@ impl OmaCleanerApp {
             "catppuccin-mocha",
             "kanagawa",
             "nord",
+            "rose-pine",
+            "gruvbox-dark",
+            "everforest",
         ];
         let theme_dropdown = gtk4::DropDown::from_strings(&theme_names);
         theme_dropdown.set_tooltip_text(Some("Switch color palette or follow live Omarchy theme"));
@@ -128,8 +135,14 @@ impl OmaCleanerApp {
 
         let header_scan_btn = gtk4::Button::with_label("Scan System");
         header_scan_btn.set_icon_name("view-refresh-symbolic");
-        header_scan_btn.set_tooltip_text(Some("Rescan system caches and storage"));
+        header_scan_btn.set_tooltip_text(Some("Rescan system caches and storage (Ctrl+R)"));
         header.pack_start(&header_scan_btn);
+
+        let header_doctor_btn = gtk4::Button::with_label("System Doctor");
+        header_doctor_btn.set_tooltip_text(Some(
+            "Run 8-point Omarchy System Health & Security diagnostics and export report (Ctrl+D)",
+        ));
+        header.pack_start(&header_doctor_btn);
 
         // Top Progress Banner (Revealer — non-blocking real-time scan/clean status)
         let progress_revealer = gtk4::Revealer::builder()
@@ -216,6 +229,8 @@ impl OmaCleanerApp {
         let nav_stack = gtk4::Stack::builder()
             .transition_type(gtk4::StackTransitionType::Crossfade)
             .transition_duration(180)
+            .hhomogeneous(false)
+            .vhomogeneous(false)
             .hexpand(true)
             .vexpand(true)
             .build();
@@ -405,6 +420,9 @@ impl OmaCleanerApp {
         ch_text_box.append(&ch_title);
         ch_text_box.append(&cleanup_selected_lbl);
 
+        let clear_exclusions_btn = gtk4::Button::with_label("Clear Exclusions");
+        clear_exclusions_btn.add_css_class("oma-btn-deep");
+        clear_exclusions_btn.set_visible(!config.borrow().excluded_items.is_empty());
         let select_safe_btn = gtk4::Button::with_label("Safe Defaults");
         select_safe_btn.add_css_class("oma-btn-deep");
         let dry_run_selected_btn = gtk4::Button::with_label("Dry-Run Selected");
@@ -413,6 +431,7 @@ impl OmaCleanerApp {
         clean_selected_btn.add_css_class("oma-btn-primary");
 
         cleanup_header_card.append(&ch_text_box);
+        cleanup_header_card.append(&clear_exclusions_btn);
         cleanup_header_card.append(&select_safe_btn);
         cleanup_header_card.append(&dry_run_selected_btn);
         cleanup_header_card.append(&clean_selected_btn);
@@ -432,17 +451,23 @@ impl OmaCleanerApp {
         let av_hero_card = gtk4::Box::new(gtk4::Orientation::Vertical, 14);
         av_hero_card.add_css_class("oma-hero-card");
 
-        let av_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        let av_top_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 20);
+        let av_score_ring = SecurityScoreRing::new(initial_palette.clone());
+        av_top_row.append(&av_score_ring.area);
+
         let av_title_col = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
         av_title_col.set_hexpand(true);
-        let av_eyebrow = gtk4::Label::new(Some("OMARCHY REAL-TIME MALWARE, HEURISTIC & HARDENING SHIELD"));
+        av_title_col.set_valign(gtk4::Align::Center);
+        let av_eyebrow = gtk4::Label::new(Some(
+            "OMARCHY 8-LAYER MALWARE, HEURISTIC, SOCKET-PID & INTEGRITY SHIELD",
+        ));
         av_eyebrow.set_halign(gtk4::Align::Start);
         av_eyebrow.add_css_class("oma-eyebrow");
         let av_title = gtk4::Label::new(Some("Antivirus & Security Shield"));
         av_title.set_halign(gtk4::Align::Start);
         av_title.add_css_class("oma-section-title");
         let av_status_lbl = gtk4::Label::new(Some(
-            "Running initial Quick Security Scan (Downloads, /tmp, Omarchy hooks, /proc & SSH/GPG permissions)...",
+            "Running initial Quick Security Scan (Downloads, /tmp, Omarchy hooks, /proc, /proc/net, cron & SSH/GPG)...",
         ));
         av_status_lbl.set_wrap(true);
         av_status_lbl.set_xalign(0.0);
@@ -457,9 +482,9 @@ impl OmaCleanerApp {
         av_score_pill.set_halign(gtk4::Align::End);
         av_score_pill.add_css_class("oma-pill-muted");
         let av_engine_pill = gtk4::Label::new(Some(if env_info.has_clamscan {
-            "7 protection layers (incl. ClamAV)"
+            "9 protection layers (incl. ClamAV)"
         } else {
-            "6 protection layers active"
+            "8 protection layers active"
         }));
         av_engine_pill.set_halign(gtk4::Align::End);
         av_engine_pill.add_css_class("oma-pill-accent");
@@ -470,20 +495,22 @@ impl OmaCleanerApp {
         av_top_row.append(&av_badges_col);
         av_hero_card.append(&av_top_row);
 
-        let av_actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
-        let av_quick_btn = gtk4::Button::with_label("Quick Security Scan");
+        let av_actions_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let av_quick_btn = gtk4::Button::with_label("Quick Scan");
         av_quick_btn.add_css_class("oma-btn-primary");
         let av_full_btn = gtk4::Button::with_label("Full Home Scan");
         av_full_btn.add_css_class("oma-btn-deep");
         let av_custom_btn = gtk4::Button::with_label("Scan Folder...");
         av_custom_btn.add_css_class("oma-btn-deep");
-        let av_quarantine_all_btn = gtk4::Button::with_label("Quarantine All Threats");
+        let av_quarantine_all_btn = gtk4::Button::with_label("Quarantine Threats");
         av_quarantine_all_btn.add_css_class("oma-btn-deep");
         av_quarantine_all_btn.set_sensitive(false);
         let av_fix_perms_btn = gtk4::Button::with_label("Repair Permissions");
         av_fix_perms_btn.add_css_class("oma-btn-deep");
         av_fix_perms_btn.set_sensitive(false);
-        let av_update_defs_btn = gtk4::Button::with_label("Update Signatures");
+        let av_custom_sigs_btn = gtk4::Button::with_label("Custom Signatures...");
+        av_custom_sigs_btn.add_css_class("oma-btn-deep");
+        let av_update_defs_btn = gtk4::Button::with_label("Update Defs");
         av_update_defs_btn.add_css_class("oma-btn-deep");
 
         av_actions_row.append(&av_quick_btn);
@@ -491,9 +518,41 @@ impl OmaCleanerApp {
         av_actions_row.append(&av_custom_btn);
         av_actions_row.append(&av_quarantine_all_btn);
         av_actions_row.append(&av_fix_perms_btn);
+        av_actions_row.append(&av_custom_sigs_btn);
         av_actions_row.append(&av_update_defs_btn);
         av_hero_card.append(&av_actions_row);
         av_root.append(&av_hero_card);
+
+        // Cryptographic File Integrity Baseline Card
+        let av_baseline_card = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+        av_baseline_card.add_css_class("oma-card");
+        let avb_col = gtk4::Box::new(gtk4::Orientation::Vertical, 3);
+        avb_col.set_hexpand(true);
+        let avb_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let avb_title = gtk4::Label::new(Some("Cryptographic File Integrity Baseline"));
+        avb_title.add_css_class("oma-card-title");
+        let av_baseline_badge = gtk4::Label::new(Some("Unsealed"));
+        av_baseline_badge.add_css_class("oma-pill-muted");
+        avb_hdr.append(&avb_title);
+        avb_hdr.append(&av_baseline_badge);
+        let av_baseline_desc = gtk4::Label::new(Some(
+            "Snapshot SHA-256 hashes of ~/.ssh/authorized_keys, shell profiles, Omarchy hooks & /etc/ld.so.preload to detect silent tampering.",
+        ));
+        av_baseline_desc.set_wrap(true);
+        av_baseline_desc.set_xalign(0.0);
+        av_baseline_desc.add_css_class("oma-muted");
+        avb_col.append(&avb_hdr);
+        avb_col.append(&av_baseline_desc);
+        let av_verify_base_btn = gtk4::Button::with_label("Verify Now");
+        av_verify_base_btn.set_valign(gtk4::Align::Center);
+        av_verify_base_btn.add_css_class("oma-btn-deep");
+        let av_seal_base_btn = gtk4::Button::with_label("Seal Trusted Baseline");
+        av_seal_base_btn.set_valign(gtk4::Align::Center);
+        av_seal_base_btn.add_css_class("oma-btn-deep");
+        av_baseline_card.append(&avb_col);
+        av_baseline_card.append(&av_verify_base_btn);
+        av_baseline_card.append(&av_seal_base_btn);
+        av_root.append(&av_baseline_card);
 
         let av_findings_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         av_findings_card.add_css_class("oma-card");
@@ -525,7 +584,7 @@ impl OmaCleanerApp {
         nav_stack.add_named(&av_scroll, Some("antivirus"));
 
         // =========================================================================
-        // 3. DISK ANALYZER VIEW
+        // 4. DISK ANALYZER VIEW
         // =========================================================================
         let analyzer_scroll = scrolled_page();
         let analyzer_root = page_container();
@@ -543,6 +602,9 @@ impl OmaCleanerApp {
             "Read-only storage breakdown — personal files are never automatically deleted.",
         ));
         analyzer_summary_lbl.set_halign(gtk4::Align::Start);
+        analyzer_summary_lbl.set_wrap(true);
+        analyzer_summary_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        analyzer_summary_lbl.set_xalign(0.0);
         analyzer_summary_lbl.add_css_class("oma-muted");
         at_title_box.append(&at_title);
         at_title_box.append(&analyzer_summary_lbl);
@@ -595,11 +657,50 @@ impl OmaCleanerApp {
         analyzer_cols.append(&dirs_card);
         analyzer_cols.append(&files_card);
         analyzer_root.append(&analyzer_cols);
+
+        // Stale Project Build Artifacts Card
+        let stale_builds_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        stale_builds_card.add_css_class("oma-card");
+        let sb_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let sb_title = gtk4::Label::new(Some(
+            "Stale Project Build Artifacts (Inactive target/, node_modules/, .next/, build/)",
+        ));
+        sb_title.set_halign(gtk4::Align::Start);
+        sb_title.set_hexpand(true);
+        sb_title.add_css_class("oma-card-title");
+        let stale_builds_badge = gtk4::Label::new(Some("0 B"));
+        stale_builds_badge.add_css_class("oma-pill-muted");
+        sb_hdr.append(&sb_title);
+        sb_hdr.append(&stale_builds_badge);
+        let stale_builds_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        stale_builds_card.append(&sb_hdr);
+        stale_builds_card.append(&stale_builds_box);
+        analyzer_root.append(&stale_builds_card);
+
+        // Cryptographic Duplicate File Groups Card
+        let duplicates_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
+        duplicates_card.add_css_class("oma-card");
+        let dup_hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let dup_title = gtk4::Label::new(Some(
+            "Exact Duplicate File Groups (SHA-256 Verified — Reversible Move to Trash)",
+        ));
+        dup_title.set_halign(gtk4::Align::Start);
+        dup_title.set_hexpand(true);
+        dup_title.add_css_class("oma-card-title");
+        let duplicates_badge = gtk4::Label::new(Some("0 B wasted"));
+        duplicates_badge.add_css_class("oma-pill-muted");
+        dup_hdr.append(&dup_title);
+        dup_hdr.append(&duplicates_badge);
+        let duplicates_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+        duplicates_card.append(&dup_hdr);
+        duplicates_card.append(&duplicates_box);
+        analyzer_root.append(&duplicates_card);
+
         analyzer_scroll.set_child(Some(&analyzer_root));
         nav_stack.add_named(&analyzer_scroll, Some("analyzer"));
 
         // =========================================================================
-        // 4. AUTOMATIC MAINTENANCE VIEW
+        // 5. AUTOMATIC MAINTENANCE VIEW
         // =========================================================================
         let maint_scroll = scrolled_page();
         let maint_root = page_container();
@@ -662,6 +763,19 @@ impl OmaCleanerApp {
         let tmp_spin = gtk4::SpinButton::with_range(6.0, 336.0, 6.0);
         tmp_spin.set_value(config.borrow().temp_file_min_age_hours as f64);
 
+        let cd_lbl = gtk4::Label::new(Some("Crash Coredump Retention (Days):"));
+        cd_lbl.set_halign(gtk4::Align::Start);
+        let cd_spin = gtk4::SpinButton::with_range(0.0, 90.0, 1.0);
+        cd_spin.set_value(config.borrow().coredump_min_age_days as f64);
+
+        let av_maint_lbl = gtk4::Label::new(Some("Run Quick Security Shield on Schedule:"));
+        av_maint_lbl.set_halign(gtk4::Align::Start);
+        let av_maint_switch = gtk4::Switch::builder()
+            .halign(gtk4::Align::Start)
+            .valign(gtk4::Align::Center)
+            .active(config.borrow().av_auto_scan_on_maintenance)
+            .build();
+
         limits_grid.attach(&freq_lbl, 0, 0, 1, 1);
         limits_grid.attach(&freq_dropdown, 1, 0, 1, 1);
         limits_grid.attach(&keep_lbl, 2, 0, 1, 1);
@@ -670,10 +784,17 @@ impl OmaCleanerApp {
         limits_grid.attach(&j_spin, 1, 1, 1, 1);
         limits_grid.attach(&tmp_lbl, 2, 1, 1, 1);
         limits_grid.attach(&tmp_spin, 3, 1, 1, 1);
+        limits_grid.attach(&cd_lbl, 0, 2, 1, 1);
+        limits_grid.attach(&cd_spin, 1, 2, 1, 1);
+        limits_grid.attach(&av_maint_lbl, 2, 2, 1, 1);
+        limits_grid.attach(&av_maint_switch, 3, 2, 1, 1);
         maint_top_card.append(&limits_grid);
 
         let maint_unit_status_lbl = gtk4::Label::new(Some(""));
         maint_unit_status_lbl.set_halign(gtk4::Align::Start);
+        maint_unit_status_lbl.set_wrap(true);
+        maint_unit_status_lbl.set_wrap_mode(gtk4::pango::WrapMode::WordChar);
+        maint_unit_status_lbl.set_xalign(0.0);
         maint_unit_status_lbl.add_css_class("oma-mono");
         maint_unit_status_lbl.add_css_class("oma-muted");
         maint_top_card.append(&maint_unit_status_lbl);
@@ -740,7 +861,7 @@ impl OmaCleanerApp {
         nav_stack.add_named(&maint_scroll, Some("maintenance"));
 
         // =========================================================================
-        // 5. STARTUP & BACKGROUND SERVICES VIEW
+        // 6. STARTUP & BACKGROUND SERVICES VIEW
         // =========================================================================
         let startup_scroll = scrolled_page();
         let startup_root = page_container();
@@ -790,18 +911,27 @@ impl OmaCleanerApp {
         nav_stack.add_named(&startup_scroll, Some("startup"));
 
         // =========================================================================
-        // 6. CLEANUP HISTORY & AUDIT LOG VIEW
+        // 7. CLEANUP HISTORY & AUDIT LOG VIEW
         // =========================================================================
         let hist_scroll = scrolled_page();
         let hist_root = page_container();
 
         let hist_card = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
         hist_card.add_css_class("oma-card");
+        let hist_hdr_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
         let h_title = gtk4::Label::new(Some("Cleanup & Maintenance History"));
         h_title.set_halign(gtk4::Align::Start);
+        h_title.set_hexpand(true);
         h_title.add_css_class("oma-section-title");
+        let export_report_btn = gtk4::Button::with_label("Export Health Report...");
+        export_report_btn.add_css_class("oma-btn-deep");
+        let clear_history_btn = gtk4::Button::with_label("Clear History");
+        clear_history_btn.add_css_class("oma-btn-deep");
+        hist_hdr_row.append(&h_title);
+        hist_hdr_row.append(&export_report_btn);
+        hist_hdr_row.append(&clear_history_btn);
         let full_history_box = gtk4::Box::new(gtk4::Orientation::Vertical, 10);
-        hist_card.append(&h_title);
+        hist_card.append(&hist_hdr_row);
         hist_card.append(&full_history_box);
         hist_root.append(&hist_card);
 
@@ -912,6 +1042,7 @@ impl OmaCleanerApp {
             let bar1_c = dash_storage_bar.clone();
             let bar2_c = analyzer_bar.clone();
             let pill_c = theme_pill.clone();
+            let ring_c = av_score_ring.clone();
             theme_dropdown.connect_selected_notify(move |dd| {
                 let idx = dd.selected() as usize;
                 let id = theme_ids.get(idx).copied().unwrap_or("auto");
@@ -925,6 +1056,7 @@ impl OmaCleanerApp {
                 gauge_c.set_palette(pal.clone());
                 bar1_c.set_palette(pal.clone());
                 bar2_c.set_palette(pal.clone());
+                ring_c.set_palette(pal.clone());
                 pill_c.set_text(&format!("Theme: {}", pal.name));
             });
         }
@@ -1110,7 +1242,11 @@ impl OmaCleanerApp {
                         },
                     );
                     let rescan = engine.scan_all(&c_thread, |_| {});
-                    let disk = DiskAnalyzer::new(p_thread).analyze(c_thread.large_file_threshold_mb);
+                    let disk = DiskAnalyzer::new(p_thread).analyze_detailed(
+                        c_thread.large_file_threshold_mb,
+                        c_thread.stale_build_min_age_days,
+                        c_thread.duplicate_min_size_mb,
+                    );
                     let _ = tx_thread.send(WorkerMessage::CleanFinished {
                         report,
                         rescan,
@@ -1143,7 +1279,7 @@ impl OmaCleanerApp {
                 let dlg = gtk4::Window::builder()
                     .transient_for(&win_c)
                     .modal(true)
-                    .title(&format!("Confirm {mode_title}"))
+                    .title(format!("Confirm {mode_title}"))
                     .default_width(660)
                     .default_height(520)
                     .build();
@@ -1342,7 +1478,11 @@ impl OmaCleanerApp {
                             });
                         }
                     });
-                    let disk = DiskAnalyzer::new(p_thread).analyze(c_thread.large_file_threshold_mb);
+                    let disk = DiskAnalyzer::new(p_thread).analyze_detailed(
+                        c_thread.large_file_threshold_mb,
+                        c_thread.stale_build_min_age_days,
+                        c_thread.duplicate_min_size_mb,
+                    );
                     let _ = tx_thread.send(WorkerMessage::ScanAndDiskFinished { scan, disk });
                 });
             })
@@ -1583,29 +1723,36 @@ impl OmaCleanerApp {
         }
 
         // Wire Disk Analyzer Rescan & Threshold Selector
-        {
+        let start_disk_rescan: Rc<dyn Fn()> = {
             let paths_c = paths.clone();
             let cfg_c = config.clone();
             let tx_c = tx.clone();
             let dd_c = threshold_dropdown.clone();
-            let trigger_disk = Rc::new(move || {
+            Rc::new(move || {
                 let idx = dd_c.selected() as usize;
                 let mb = threshold_values.get(idx).copied().unwrap_or(100);
-                {
+                let c_t = {
                     let mut cfg = cfg_c.borrow_mut();
                     cfg.large_file_threshold_mb = mb;
                     let _ = cfg.save(&paths_c);
-                }
+                    cfg.clone()
+                };
                 let p_t = paths_c.clone();
                 let tx_t = tx_c.clone();
                 thread::spawn(move || {
-                    let report = DiskAnalyzer::new(p_t).analyze(mb);
+                    let report = DiskAnalyzer::new(p_t).analyze_detailed(
+                        mb,
+                        c_t.stale_build_min_age_days,
+                        c_t.duplicate_min_size_mb,
+                    );
                     let _ = tx_t.send(WorkerMessage::DiskOnlyFinished(report));
                 });
-            });
-            let td1 = trigger_disk.clone();
+            })
+        };
+        {
+            let td1 = start_disk_rescan.clone();
             rescan_disk_btn.connect_clicked(move |_| td1());
-            let td2 = trigger_disk;
+            let td2 = start_disk_rescan.clone();
             threshold_dropdown.connect_selected_notify(move |_| td2());
         }
 
@@ -1618,6 +1765,8 @@ impl OmaCleanerApp {
             let sp_keep = keep_spin.clone();
             let sp_j = j_spin.clone();
             let sp_tmp = tmp_spin.clone();
+            let sp_cd = cd_spin.clone();
+            let sw_av = av_maint_switch.clone();
             let cat_sw_list = auto_cat_switches.clone();
             let refresh_m = refresh_maintenance_ui.clone();
             let toast_c = toast_overlay.clone();
@@ -1635,6 +1784,8 @@ impl OmaCleanerApp {
                     cfg.pacman_keep_versions = sp_keep.value() as usize;
                     cfg.journal_max_size_mb = sp_j.value() as u64;
                     cfg.temp_file_min_age_hours = sp_tmp.value() as u64;
+                    cfg.coredump_min_age_days = sp_cd.value() as u64;
+                    cfg.av_auto_scan_on_maintenance = sw_av.is_active();
                     cfg.auto_clean_categories.clear();
                     for (cat, sw) in &cat_sw_list {
                         if sw.is_active() {
@@ -1684,8 +1835,278 @@ impl OmaCleanerApp {
             refresh_startup_btn.connect_clicked(move |_| sr());
         }
 
+        // Integrity Baseline Card (Layer 8 tamper detection)
+        let refresh_baseline_ui: Rc<dyn Fn()> = {
+            let paths_c = paths.clone();
+            let badge = av_baseline_badge.clone();
+            let desc = av_baseline_desc.clone();
+            let verify_btn = av_verify_base_btn.clone();
+            let seal_btn = av_seal_base_btn.clone();
+            Rc::new(move || {
+                let av = AntivirusEngine::new(paths_c.clone());
+                for c in [
+                    "oma-pill-safe",
+                    "oma-pill-warn",
+                    "oma-pill-danger",
+                    "oma-pill-muted",
+                ] {
+                    badge.remove_css_class(c);
+                }
+                match av.verify_integrity_baseline() {
+                    None => {
+                        badge.set_text("Unsealed");
+                        badge.add_css_class("oma-pill-muted");
+                        desc.set_text(
+                            "No trusted baseline yet. Seal one on a known-good system to detect silent tampering of shell rc files, SSH keys, autostart entries and systemd user units.",
+                        );
+                        verify_btn.set_sensitive(false);
+                        seal_btn.set_label("Seal Trusted Baseline");
+                    }
+                    Some(rep) if rep.intact => {
+                        badge.set_text("Intact");
+                        badge.add_css_class("oma-pill-safe");
+                        desc.set_text(&format!(
+                            "All {} monitored persistence files match the baseline sealed {}.",
+                            rep.checked_files,
+                            rep.baseline_created_at.format("%Y-%m-%d %H:%M UTC")
+                        ));
+                        verify_btn.set_sensitive(true);
+                        seal_btn.set_label("Re-seal Baseline");
+                    }
+                    Some(rep) => {
+                        let critical = rep.drifts.iter().filter(|d| d.is_critical_surface).count();
+                        badge.set_text(&format!("{} Drift(s)", rep.drifts.len()));
+                        badge.add_css_class(if critical > 0 {
+                            "oma-pill-danger"
+                        } else {
+                            "oma-pill-warn"
+                        });
+                        let preview: Vec<String> = rep
+                            .drifts
+                            .iter()
+                            .take(3)
+                            .map(|d| format!("{} {}", d.change_kind, d.path.display()))
+                            .collect();
+                        let more = rep.drifts.len().saturating_sub(preview.len());
+                        desc.set_text(&format!(
+                            "{} change(s) since {} ({} on critical surfaces): {}{}. Re-seal only if you made these changes yourself.",
+                            rep.drifts.len(),
+                            rep.baseline_created_at.format("%Y-%m-%d %H:%M UTC"),
+                            critical,
+                            preview.join("; "),
+                            if more > 0 {
+                                format!(" (+{more} more)")
+                            } else {
+                                String::new()
+                            }
+                        ));
+                        verify_btn.set_sensitive(true);
+                        seal_btn.set_label("Re-seal Baseline");
+                    }
+                }
+            })
+        };
+        {
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            let rb = refresh_baseline_ui.clone();
+            let rescan_av = start_av_scan.clone();
+            av_seal_base_btn.connect_clicked(move |_| {
+                match AntivirusEngine::new(paths_c.clone()).save_integrity_baseline() {
+                    Ok(b) => toast_c.add_toast(adw::Toast::new(&format!(
+                        "Sealed trusted integrity baseline over {} files",
+                        b.files.len()
+                    ))),
+                    Err(e) => toast_c
+                        .add_toast(adw::Toast::new(&format!("Failed sealing baseline: {e}"))),
+                }
+                rb();
+                rescan_av(AvScanScope::QuickScan);
+            });
+        }
+        {
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            let rb = refresh_baseline_ui.clone();
+            av_verify_base_btn.connect_clicked(move |_| {
+                rb();
+                let msg = match AntivirusEngine::new(paths_c.clone()).verify_integrity_baseline() {
+                    None => "No baseline sealed yet".to_string(),
+                    Some(r) if r.intact => {
+                        format!("Baseline intact — {} files verified", r.checked_files)
+                    }
+                    Some(r) => format!("Baseline drift detected in {} file(s)", r.drifts.len()),
+                };
+                toast_c.add_toast(adw::Toast::new(&msg));
+            });
+        }
+
+        // Custom Signature Manager
+        {
+            let win_c = window.clone();
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan_av = start_av_scan.clone();
+            av_custom_sigs_btn.connect_clicked(move |_| {
+                show_custom_signatures_modal(&win_c, &paths_c, &toast_c, &rescan_av);
+            });
+        }
+
+        // Exclusion Rules (Clear button + modal hook)
+        let update_exclusions_btn: Rc<dyn Fn()> = {
+            let cfg_c = config.clone();
+            let btn = clear_exclusions_btn.clone();
+            Rc::new(move || {
+                let n = cfg_c.borrow().excluded_items.len();
+                btn.set_visible(n > 0);
+                btn.set_label(&format!("Clear Exclusions ({n})"));
+            })
+        };
+        update_exclusions_btn();
+        {
+            let upd = update_exclusions_btn.clone();
+            let rescan = start_full_scan.clone();
+            let hook: Rc<dyn Fn()> = Rc::new(move || {
+                upd();
+                rescan();
+            });
+            EXCLUSIONS_CHANGED_HOOK.with(|h| *h.borrow_mut() = Some(hook));
+        }
+        {
+            let cfg_c = config.clone();
+            let paths_c = paths.clone();
+            let upd = update_exclusions_btn.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan = start_full_scan.clone();
+            clear_exclusions_btn.connect_clicked(move |_| {
+                let n = {
+                    let mut cfg = cfg_c.borrow_mut();
+                    let n = cfg.excluded_items.len();
+                    cfg.excluded_items.clear();
+                    let _ = cfg.save(&paths_c);
+                    n
+                };
+                upd();
+                toast_c.add_toast(adw::Toast::new(&format!("Cleared {n} exclusion rule(s)")));
+                rescan();
+            });
+        }
+
+        // Cleanup History Clearing
+        {
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            let rh = refresh_history_ui.clone();
+            clear_history_btn.connect_clicked(move |_| {
+                match HistoryStore::new(paths_c.clone()).clear_entries() {
+                    Ok(()) => toast_c.add_toast(adw::Toast::new(
+                        "Cleared cleanup history (audit log preserved)",
+                    )),
+                    Err(e) => toast_c
+                        .add_toast(adw::Toast::new(&format!("Failed clearing history: {e}"))),
+                }
+                rh();
+            });
+        }
+
+        // System Doctor (8-point health diagnostics)
+        let doctor_busy = Rc::new(RefCell::new(false));
+        let start_doctor: Rc<dyn Fn()> = {
+            let busy_c = doctor_busy.clone();
+            let paths_c = paths.clone();
+            let cfg_c = config.clone();
+            let tx_c = tx.clone();
+            let toast_c = toast_overlay.clone();
+            Rc::new(move || {
+                if *busy_c.borrow() {
+                    return;
+                }
+                *busy_c.borrow_mut() = true;
+                toast_c.add_toast(adw::Toast::new("Running System Doctor diagnostics..."));
+                let p_t = paths_c.clone();
+                let c_t = cfg_c.borrow().clone();
+                let tx_t = tx_c.clone();
+                thread::spawn(move || {
+                    let report = SystemDoctor::new(p_t).diagnose(&c_t);
+                    let _ = tx_t.send(WorkerMessage::DoctorFinished(report));
+                });
+            })
+        };
+        {
+            let d = start_doctor.clone();
+            header_doctor_btn.connect_clicked(move |_| d());
+        }
+        {
+            let d = start_doctor.clone();
+            export_report_btn.connect_clicked(move |_| d());
+        }
+
+        // Stale Build Artifacts & Duplicate File Cards
+        let disk_extras: Rc<dyn Fn(&DiskAnalysisReport)> = {
+            let sb = stale_builds_badge.clone();
+            let sbox = stale_builds_box.clone();
+            let db = duplicates_badge.clone();
+            let dbox = duplicates_box.clone();
+            let paths_c = paths.clone();
+            let toast_c = toast_overlay.clone();
+            let rescan = start_disk_rescan.clone();
+            Rc::new(move |disk: &DiskAnalysisReport| {
+                populate_build_and_duplicates(
+                    disk, &sb, &sbox, &db, &dbox, &paths_c, &toast_c, &rescan,
+                );
+            })
+        };
+
+        // Global Keyboard Shortcuts
+        {
+            let key_ctl = gtk4::EventControllerKey::new();
+            let s_scan = start_full_scan.clone();
+            let s_av = start_av_scan.clone();
+            let s_doc = start_doctor.clone();
+            let nl = nav_list.clone();
+            let win_weak = window.downgrade();
+            key_ctl.connect_key_pressed(move |_, key, _code, state| {
+                if !state.contains(gdk::ModifierType::CONTROL_MASK) {
+                    return glib::Propagation::Proceed;
+                }
+                match key {
+                    gdk::Key::r | gdk::Key::R => {
+                        s_scan();
+                        s_av(AvScanScope::QuickScan);
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::d | gdk::Key::D => {
+                        s_doc();
+                        glib::Propagation::Stop
+                    }
+                    gdk::Key::q | gdk::Key::Q => {
+                        if let Some(w) = win_weak.upgrade() {
+                            w.close();
+                        }
+                        glib::Propagation::Stop
+                    }
+                    k => {
+                        if let Some(d) = k.to_unicode().and_then(|c| c.to_digit(10)) {
+                            if (1..=7).contains(&d) {
+                                if let Some(r) = nl.row_at_index(d as i32 - 1) {
+                                    nl.select_row(Some(&r));
+                                }
+                                return glib::Propagation::Stop;
+                            }
+                        }
+                        glib::Propagation::Proceed
+                    }
+                }
+            });
+            window.add_controller(key_ctl);
+        }
+
         // Poll Worker Channel cleanly on GLib MainContext
         {
+            let ring_c = av_score_ring.clone();
+            let refresh_baseline_cb = refresh_baseline_ui.clone();
+            let disk_extras = disk_extras.clone();
+            let doctor_busy_c = doctor_busy.clone();
             let busy_c = is_busy.clone();
             let av_busy_c = is_av_busy.clone();
             let rev_c = progress_revealer.clone();
@@ -1777,6 +2198,7 @@ impl OmaCleanerApp {
                                 &dirs_an,
                                 &files_an,
                             );
+                            disk_extras(&disk);
                             *scan_store.borrow_mut() = Some(scan);
                             *disk_store.borrow_mut() = Some(disk);
                             refresh_maint();
@@ -1791,6 +2213,7 @@ impl OmaCleanerApp {
                                 &dirs_an,
                                 &files_an,
                             );
+                            disk_extras(&disk);
                             *disk_store.borrow_mut() = Some(disk);
                         }
                         WorkerMessage::AvScanStep { index, total, area } => {
@@ -1814,6 +2237,22 @@ impl OmaCleanerApp {
                                 &rescan_av_cb,
                             );
                             refresh_q_cb();
+                            let threat_count = report
+                                .findings
+                                .iter()
+                                .filter(|f| {
+                                    matches!(
+                                        f.severity,
+                                        ThreatSeverity::Critical | ThreatSeverity::High
+                                    )
+                                })
+                                .count();
+                            ring_c.update_score(
+                                report.security_score,
+                                report.active_engines.len(),
+                                threat_count,
+                            );
+                            refresh_baseline_cb();
                             *av_store.borrow_mut() = Some(report);
 
                             if let (Some(scan), Some(disk)) = (
@@ -1901,6 +2340,7 @@ impl OmaCleanerApp {
                                 &dirs_an,
                                 &files_an,
                             );
+                            disk_extras(&disk);
                             *scan_store.borrow_mut() = Some(rescan);
                             *disk_store.borrow_mut() = Some(disk);
                             refresh_hist();
@@ -1916,6 +2356,10 @@ impl OmaCleanerApp {
                                 &refresh_startup_cb,
                             );
                         }
+                        WorkerMessage::DoctorFinished(report) => {
+                            *doctor_busy_c.borrow_mut() = false;
+                            show_doctor_modal(&win_c, &report, &toast_c);
+                        }
                     }
                 }
                 glib::ControlFlow::Continue
@@ -1926,6 +2370,7 @@ impl OmaCleanerApp {
         refresh_maintenance_ui();
         refresh_history_ui();
         refresh_quarantine_ui();
+        refresh_baseline_ui();
         start_full_scan();
         start_av_scan(AvScanScope::QuickScan);
         start_startup_refresh();
@@ -2199,8 +2644,10 @@ fn populate_cleanup_rows(
         {
             let win_c = window.clone();
             let res_clone = cat_res.clone();
+            let cfg_c = config.clone();
+            let p_c = paths.clone();
             inspect_btn.connect_clicked(move |_| {
-                show_category_items_modal(&win_c, &res_clone);
+                show_category_items_modal(&win_c, &res_clone, &cfg_c, &p_c);
             });
         }
 
@@ -2213,11 +2660,36 @@ fn populate_cleanup_rows(
     }
 }
 
-fn show_category_items_modal(parent: &adw::ApplicationWindow, res: &CategoryScanResult) {
+thread_local! {
+    /// Main-window hook invoked whenever the user toggles an item exclusion from an
+    /// inspect modal (updates the "Clear Exclusions" button and triggers a rescan).
+    static EXCLUSIONS_CHANGED_HOOK: RefCell<Option<Rc<dyn Fn()>>> = RefCell::new(None);
+}
+
+fn notify_exclusions_changed() {
+    let hook = EXCLUSIONS_CHANGED_HOOK.with(|h| h.borrow().clone());
+    if let Some(cb) = hook {
+        cb();
+    }
+}
+
+fn exclusion_key(item: &omacleaner_core::ScanItem) -> String {
+    item.path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| item.label.clone())
+}
+
+fn show_category_items_modal(
+    parent: &adw::ApplicationWindow,
+    res: &CategoryScanResult,
+    config: &Rc<RefCell<AppConfig>>,
+    paths: &SystemPaths,
+) {
     let dlg = gtk4::Window::builder()
         .transient_for(parent)
         .modal(true)
-        .title(&format!(
+        .title(format!(
             "{} — {} ({} items)",
             res.category.title(),
             format_bytes(res.reclaimable_bytes),
@@ -2265,6 +2737,37 @@ fn show_category_items_modal(parent: &adw::ApplicationWindow, res: &CategoryScan
         });
         top.append(&l);
         top.append(&sz);
+
+        let key = exclusion_key(item);
+        let currently_excluded = config.borrow().excluded_items.contains(&key)
+            || config.borrow().is_excluded(&item.label, item.path.as_deref());
+        let ex_btn = gtk4::Button::with_label(if currently_excluded {
+            "Unexclude"
+        } else {
+            "Exclude"
+        });
+        ex_btn.add_css_class("flat");
+        ex_btn.set_tooltip_text(Some(
+            "Exclusions are never cleaned (persisted in config.toml as excluded_items)",
+        ));
+        {
+            let cfg_c = config.clone();
+            let p_c = paths.clone();
+            ex_btn.connect_clicked(move |b| {
+                let now_excluded = {
+                    let mut cfg = cfg_c.borrow_mut();
+                    let was = cfg.excluded_items.remove(&key);
+                    if !was {
+                        cfg.excluded_items.insert(key.clone());
+                    }
+                    let _ = cfg.save(&p_c);
+                    !was
+                };
+                b.set_label(if now_excluded { "Unexclude" } else { "Exclude" });
+                notify_exclusions_changed();
+            });
+        }
+        top.append(&ex_btn);
         r.append(&top);
 
         let path_txt = item
@@ -2941,4 +3444,520 @@ fn populate_quarantine_vault(
         row.append(&del_btn);
         vault_box.append(&row);
     }
+}
+
+fn open_folder_in_file_manager(dir: &std::path::Path) {
+    let uri = gio::File::for_path(dir).uri();
+    let _ = gio::AppInfo::launch_default_for_uri(&uri, None::<&gio::AppLaunchContext>);
+}
+
+fn empty_hint(text: &str) -> gtk4::Label {
+    let l = gtk4::Label::new(Some(text));
+    l.set_halign(gtk4::Align::Start);
+    l.set_wrap(true);
+    l.set_xalign(0.0);
+    l.add_css_class("oma-muted");
+    l
+}
+
+/// Populates the Disk Analyzer "Stale Project Builds" and "Duplicate Files" cards.
+/// Build directories are only removed after manifest verification; duplicate copies are
+/// moved to the Freedesktop Trash (fully reversible) — never hard-deleted.
+#[allow(clippy::too_many_arguments)]
+fn populate_build_and_duplicates(
+    disk: &DiskAnalysisReport,
+    stale_badge: &gtk4::Label,
+    stale_box: &gtk4::Box,
+    dup_badge: &gtk4::Label,
+    dup_box: &gtk4::Box,
+    paths: &SystemPaths,
+    toast: &adw::ToastOverlay,
+    rescan_disk: &Rc<dyn Fn()>,
+) {
+    clear_box(stale_box);
+    clear_box(dup_box);
+
+    let stale_total: u64 = disk.stale_build_artifacts.iter().map(|a| a.bytes).sum();
+    stale_badge.set_text(&format!(
+        "{} • {} dir(s)",
+        format_bytes(stale_total),
+        disk.stale_build_artifacts.len()
+    ));
+    if disk.stale_build_artifacts.is_empty() {
+        stale_box.append(&empty_hint(
+            "No stale build directories found. Rust target/, node_modules/, CMake build/, Gradle and Zig caches untouched for a while will appear here.",
+        ));
+    }
+    for art in disk.stale_build_artifacts.iter().take(25) {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+        row.add_css_class("oma-row-item");
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.set_hexpand(true);
+        let t = gtk4::Label::new(Some(&format!(
+            "{}  ·  {}  ·  idle {} days",
+            art.project_name, art.ecosystem, art.stale_days
+        )));
+        t.set_halign(gtk4::Align::Start);
+        t.add_css_class("oma-card-title");
+        let p_str = art.artifact_path.display().to_string();
+        let p = gtk4::Label::new(Some(&p_str));
+        p.set_halign(gtk4::Align::Start);
+        p.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+        p.set_tooltip_text(Some(&p_str));
+        p.set_xalign(0.0);
+        p.add_css_class("oma-mono");
+        p.add_css_class("oma-muted");
+        col.append(&t);
+        col.append(&p);
+
+        let sz = gtk4::Label::new(Some(&format_bytes(art.bytes)));
+        sz.add_css_class("oma-pill-accent");
+        sz.set_valign(gtk4::Align::Center);
+
+        let open_btn = gtk4::Button::from_icon_name("folder-open-symbolic");
+        open_btn.set_valign(gtk4::Align::Center);
+        open_btn.set_tooltip_text(Some("Open Folder"));
+        open_btn.add_css_class("flat");
+        {
+            let dir = art.artifact_path.clone();
+            open_btn.connect_clicked(move |_| open_folder_in_file_manager(&dir));
+        }
+
+        let clean_btn = gtk4::Button::with_label("Clean Build Dir");
+        clean_btn.set_valign(gtk4::Align::Center);
+        clean_btn.add_css_class("oma-btn-deep");
+        clean_btn.set_tooltip_text(Some(
+            "Removes only this regenerable build output after verifying the adjacent project manifest. Source files are never touched.",
+        ));
+        {
+            let dir = art.artifact_path.clone();
+            let p_c = paths.clone();
+            let t_c = toast.clone();
+            let rs = rescan_disk.clone();
+            clean_btn.connect_clicked(move |b| {
+                b.set_sensitive(false);
+                match DiskAnalyzer::new(p_c.clone()).clean_stale_build_artifact(&dir, false) {
+                    Ok((bytes, items, eco)) => t_c.add_toast(adw::Toast::new(&format!(
+                        "Freed {} ({items} items) from {eco} build output",
+                        format_bytes(bytes)
+                    ))),
+                    Err(e) => {
+                        b.set_sensitive(true);
+                        t_c.add_toast(adw::Toast::new(&format!("Refused: {e}")));
+                    }
+                }
+                rs();
+            });
+        }
+
+        row.append(&col);
+        row.append(&sz);
+        row.append(&open_btn);
+        row.append(&clean_btn);
+        stale_box.append(&row);
+    }
+
+    let wasted: u64 = disk.duplicate_groups.iter().map(|g| g.wasted_bytes).sum();
+    dup_badge.set_text(&format!(
+        "{} wasted • {} group(s)",
+        format_bytes(wasted),
+        disk.duplicate_groups.len()
+    ));
+    if disk.duplicate_groups.is_empty() {
+        dup_box.append(&empty_hint(
+            "No duplicate files found. Groups are confirmed by exact size, head/tail fingerprint and full SHA-256 — zero false positives.",
+        ));
+    }
+    for grp in disk.duplicate_groups.iter().take(20) {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+        card.add_css_class("oma-row-item");
+        let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let name = grp
+            .files
+            .first()
+            .and_then(|f| f.file_name())
+            .map(|n| n.to_string_lossy().to_string())
+            .unwrap_or_else(|| "duplicate".to_string());
+        let t = gtk4::Label::new(Some(&format!(
+            "{name}  ·  {} copies × {}",
+            grp.files.len(),
+            format_bytes(grp.each_bytes)
+        )));
+        t.set_halign(gtk4::Align::Start);
+        t.set_hexpand(true);
+        t.add_css_class("oma-card-title");
+        let w = gtk4::Label::new(Some(&format!("{} wasted", format_bytes(grp.wasted_bytes))));
+        w.add_css_class("oma-pill-warn");
+        hdr.append(&t);
+        hdr.append(&w);
+        card.append(&hdr);
+
+        let sha = gtk4::Label::new(Some(&format!("SHA-256 {}", grp.sha256)));
+        sha.set_halign(gtk4::Align::Start);
+        sha.set_selectable(true);
+        sha.add_css_class("oma-mono");
+        sha.add_css_class("oma-muted");
+        card.append(&sha);
+
+        for (i, f) in grp.files.iter().enumerate() {
+            let r = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+            let f_str = f.display().to_string();
+            let pl = gtk4::Label::new(Some(&f_str));
+            pl.set_halign(gtk4::Align::Start);
+            pl.set_hexpand(true);
+            pl.set_ellipsize(gtk4::pango::EllipsizeMode::Middle);
+            pl.set_tooltip_text(Some(&f_str));
+            pl.set_xalign(0.0);
+            pl.add_css_class("oma-mono");
+            r.append(&pl);
+            if i == 0 {
+                let keep = gtk4::Label::new(Some("Keep (original)"));
+                keep.add_css_class("oma-pill-safe");
+                r.append(&keep);
+            } else {
+                let trash_btn = gtk4::Button::with_label("Move to Trash");
+                trash_btn.add_css_class("flat");
+                trash_btn.set_tooltip_text(Some(
+                    "Reversible: moved to ~/.local/share/Trash with a .trashinfo record",
+                ));
+                let fp = f.clone();
+                let p_c = paths.clone();
+                let t_c = toast.clone();
+                let rs = rescan_disk.clone();
+                trash_btn.connect_clicked(move |b| {
+                    b.set_sensitive(false);
+                    match DiskAnalyzer::new(p_c.clone()).move_duplicate_to_trash(&fp) {
+                        Ok(_) => t_c.add_toast(adw::Toast::new(&format!(
+                            "Moved {} to Trash (restorable)",
+                            fp.file_name()
+                                .map(|n| n.to_string_lossy().to_string())
+                                .unwrap_or_default()
+                        ))),
+                        Err(e) => {
+                            b.set_sensitive(true);
+                            t_c.add_toast(adw::Toast::new(&format!("Trash failed: {e}")));
+                        }
+                    }
+                    rs();
+                });
+                r.append(&trash_btn);
+            }
+            card.append(&r);
+        }
+        dup_box.append(&card);
+    }
+}
+
+fn severity_pill_class(sev: ThreatSeverity) -> &'static str {
+    match sev {
+        ThreatSeverity::Critical | ThreatSeverity::High => "oma-pill-danger",
+        ThreatSeverity::Medium => "oma-pill-warn",
+        ThreatSeverity::Low => "oma-pill-muted",
+    }
+}
+
+fn fill_signature_list(
+    list_box: &gtk4::Box,
+    paths: &SystemPaths,
+    toast: &adw::ToastOverlay,
+    rescan_av: &Rc<dyn Fn(AvScanScope)>,
+) {
+    clear_box(list_box);
+    let sigs: Vec<CustomSignature> = AntivirusEngine::new(paths.clone()).list_custom_signatures();
+    if sigs.is_empty() {
+        list_box.append(&empty_hint(
+            "No custom signatures yet. Add a SHA-256 hash below (e.g. from an incident report or VirusTotal) to flag matching files during every scan.",
+        ));
+        return;
+    }
+    for sig in sigs {
+        let row = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        row.add_css_class("oma-row-item");
+        let col = gtk4::Box::new(gtk4::Orientation::Vertical, 2);
+        col.set_hexpand(true);
+        let n = gtk4::Label::new(Some(&sig.name));
+        n.set_halign(gtk4::Align::Start);
+        n.add_css_class("oma-card-title");
+        let h = gtk4::Label::new(Some(&sig.sha256));
+        h.set_halign(gtk4::Align::Start);
+        h.set_selectable(true);
+        h.add_css_class("oma-mono");
+        h.add_css_class("oma-muted");
+        col.append(&n);
+        col.append(&h);
+        let sev = gtk4::Label::new(Some(sig.severity.label()));
+        sev.set_valign(gtk4::Align::Center);
+        sev.add_css_class(severity_pill_class(sig.severity));
+        let rm = gtk4::Button::with_label("Remove");
+        rm.set_valign(gtk4::Align::Center);
+        rm.add_css_class("flat");
+        {
+            let lb = list_box.clone();
+            let p_c = paths.clone();
+            let t_c = toast.clone();
+            let rs = rescan_av.clone();
+            let hash = sig.sha256.clone();
+            rm.connect_clicked(move |_| {
+                match AntivirusEngine::new(p_c.clone()).remove_custom_signature(&hash) {
+                    Ok(true) => t_c.add_toast(adw::Toast::new("Removed custom signature")),
+                    Ok(false) => t_c.add_toast(adw::Toast::new("Signature already removed")),
+                    Err(e) => t_c.add_toast(adw::Toast::new(&format!("Remove failed: {e}"))),
+                }
+                fill_signature_list(&lb, &p_c, &t_c, &rs);
+                rs(AvScanScope::QuickScan);
+            });
+        }
+        row.append(&col);
+        row.append(&sev);
+        row.append(&rm);
+        list_box.append(&row);
+    }
+}
+
+/// Modal for viewing, adding and removing user-defined SHA-256 malware signatures.
+fn show_custom_signatures_modal(
+    parent: &adw::ApplicationWindow,
+    paths: &SystemPaths,
+    toast: &adw::ToastOverlay,
+    rescan_av: &Rc<dyn Fn(AvScanScope)>,
+) {
+    let dlg = gtk4::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("Custom Malware Signatures")
+        .default_width(700)
+        .default_height(520)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    vbox.add_css_class("oma-root");
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(20);
+    vbox.set_margin_end(20);
+
+    let title = gtk4::Label::new(Some("Custom SHA-256 Signature Database"));
+    title.set_halign(gtk4::Align::Start);
+    title.add_css_class("oma-section-title");
+    vbox.append(&title);
+
+    let scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 6);
+    fill_signature_list(&list_box, paths, toast, rescan_av);
+    scroll.set_child(Some(&list_box));
+    vbox.append(&scroll);
+
+    let form = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+    let hash_entry = gtk4::Entry::builder()
+        .placeholder_text("SHA-256 (64 hex chars)")
+        .hexpand(true)
+        .build();
+    let name_entry = gtk4::Entry::builder()
+        .placeholder_text("Threat name")
+        .width_chars(18)
+        .build();
+    let sev_dd = gtk4::DropDown::from_strings(&["Critical", "High", "Medium", "Low"]);
+    sev_dd.set_selected(1);
+    let add_btn = gtk4::Button::with_label("Add Signature");
+    add_btn.add_css_class("oma-btn-primary");
+    form.append(&hash_entry);
+    form.append(&name_entry);
+    form.append(&sev_dd);
+    form.append(&add_btn);
+    vbox.append(&form);
+
+    {
+        let lb = list_box.clone();
+        let p_c = paths.clone();
+        let t_c = toast.clone();
+        let rs = rescan_av.clone();
+        let he = hash_entry.clone();
+        let ne = name_entry.clone();
+        let sd = sev_dd.clone();
+        add_btn.connect_clicked(move |_| {
+            let severity = match sd.selected() {
+                0 => ThreatSeverity::Critical,
+                2 => ThreatSeverity::Medium,
+                3 => ThreatSeverity::Low,
+                _ => ThreatSeverity::High,
+            };
+            match AntivirusEngine::new(p_c.clone()).add_custom_signature(
+                he.text().as_str(),
+                ne.text().as_str(),
+                severity,
+            ) {
+                Ok(sig) => {
+                    t_c.add_toast(adw::Toast::new(&format!("Added signature '{}'", sig.name)));
+                    he.set_text("");
+                    ne.set_text("");
+                    fill_signature_list(&lb, &p_c, &t_c, &rs);
+                    rs(AvScanScope::QuickScan);
+                }
+                Err(e) => t_c.add_toast(adw::Toast::new(&format!("Invalid signature: {e}"))),
+            }
+        });
+    }
+
+    let close_btn = gtk4::Button::with_label("Close");
+    close_btn.set_halign(gtk4::Align::End);
+    close_btn.add_css_class("oma-btn-deep");
+    let d_ref = dlg.clone();
+    close_btn.connect_clicked(move |_| d_ref.close());
+    vbox.append(&close_btn);
+
+    dlg.set_child(Some(&vbox));
+    dlg.present();
+}
+
+fn doctor_status_class(status: DoctorCheckStatus) -> &'static str {
+    match status {
+        DoctorCheckStatus::Healthy => "oma-pill-safe",
+        DoctorCheckStatus::Notice => "oma-pill-accent",
+        DoctorCheckStatus::Warning => "oma-pill-warn",
+        DoctorCheckStatus::Critical => "oma-pill-danger",
+    }
+}
+
+/// Modal presenting the 8-point System Doctor health report with Markdown export.
+fn show_doctor_modal(
+    parent: &adw::ApplicationWindow,
+    report: &SystemHealthReport,
+    toast: &adw::ToastOverlay,
+) {
+    let dlg = gtk4::Window::builder()
+        .transient_for(parent)
+        .modal(true)
+        .title("System Doctor — Health Report")
+        .default_width(760)
+        .default_height(620)
+        .build();
+
+    let vbox = gtk4::Box::new(gtk4::Orientation::Vertical, 12);
+    vbox.add_css_class("oma-root");
+    vbox.set_margin_top(18);
+    vbox.set_margin_bottom(18);
+    vbox.set_margin_start(20);
+    vbox.set_margin_end(20);
+
+    let hdr = gtk4::Box::new(gtk4::Orientation::Horizontal, 12);
+    let title = gtk4::Label::new(Some(&format!(
+        "Health Score {} / 100  ·  Grade {}",
+        report.health_score, report.health_grade
+    )));
+    title.set_halign(gtk4::Align::Start);
+    title.set_hexpand(true);
+    title.add_css_class("oma-section-title");
+    let sec = gtk4::Label::new(Some(&format!("Security {}/100", report.security_score)));
+    sec.add_css_class(if report.security_score >= 80 {
+        "oma-pill-safe"
+    } else if report.security_score >= 50 {
+        "oma-pill-warn"
+    } else {
+        "oma-pill-danger"
+    });
+    hdr.append(&title);
+    hdr.append(&sec);
+    vbox.append(&hdr);
+
+    let sub = gtk4::Label::new(Some(&format!(
+        "{}{}  ·  Theme {}  ·  Disk {} / {} used  ·  {} reclaimable  ·  generated in {} ms",
+        report.distro_name,
+        report
+            .omarchy_version
+            .as_deref()
+            .map(|v| format!(" (Omarchy {v})"))
+            .unwrap_or_default(),
+        report.active_theme,
+        format_bytes(report.disk_used_bytes),
+        format_bytes(report.disk_total_bytes),
+        format_bytes(report.total_reclaimable_bytes),
+        report.duration_ms
+    )));
+    sub.set_wrap(true);
+    sub.set_xalign(0.0);
+    sub.add_css_class("oma-muted");
+    vbox.append(&sub);
+
+    let scroll = gtk4::ScrolledWindow::builder()
+        .vexpand(true)
+        .hexpand(true)
+        .build();
+    let list_box = gtk4::Box::new(gtk4::Orientation::Vertical, 8);
+    for chk in &report.checks {
+        let card = gtk4::Box::new(gtk4::Orientation::Vertical, 4);
+        card.add_css_class("oma-row-item");
+        let top = gtk4::Box::new(gtk4::Orientation::Horizontal, 8);
+        let t = gtk4::Label::new(Some(&chk.title));
+        t.set_halign(gtk4::Align::Start);
+        t.set_hexpand(true);
+        t.add_css_class("oma-card-title");
+        let pill = gtk4::Label::new(Some(chk.status.label()));
+        pill.add_css_class(doctor_status_class(chk.status));
+        top.append(&t);
+        top.append(&pill);
+        card.append(&top);
+        let s = gtk4::Label::new(Some(&chk.summary));
+        s.set_wrap(true);
+        s.set_xalign(0.0);
+        s.add_css_class("oma-muted");
+        card.append(&s);
+        if let Some(fix) = &chk.remediation {
+            let f = gtk4::Label::new(Some(&format!("Fix: {fix}")));
+            f.set_wrap(true);
+            f.set_xalign(0.0);
+            f.set_selectable(true);
+            f.add_css_class("oma-mono");
+            card.append(&f);
+        }
+        list_box.append(&card);
+    }
+    scroll.set_child(Some(&list_box));
+    vbox.append(&scroll);
+
+    let btn_row = gtk4::Box::new(gtk4::Orientation::Horizontal, 10);
+    btn_row.set_halign(gtk4::Align::End);
+    let export_btn = gtk4::Button::with_label("Export Markdown Report...");
+    export_btn.add_css_class("oma-btn-primary");
+    {
+        let md = report.to_markdown();
+        let d_c = dlg.clone();
+        let t_c = toast.clone();
+        export_btn.connect_clicked(move |_| {
+            let fd = gtk4::FileDialog::builder()
+                .title("Export Health Report")
+                .modal(true)
+                .initial_name("omacleaner-health-report.md")
+                .build();
+            let md_c = md.clone();
+            let t_inner = t_c.clone();
+            fd.save(Some(&d_c), None::<&gio::Cancellable>, move |res| {
+                if let Ok(file) = res {
+                    if let Some(path) = file.path() {
+                        match std::fs::write(&path, md_c.as_bytes()) {
+                            Ok(()) => t_inner.add_toast(adw::Toast::new(&format!(
+                                "Exported report to {}",
+                                path.display()
+                            ))),
+                            Err(e) => {
+                                t_inner.add_toast(adw::Toast::new(&format!("Export failed: {e}")))
+                            }
+                        }
+                    }
+                }
+            });
+        });
+    }
+    let close_btn = gtk4::Button::with_label("Close");
+    close_btn.add_css_class("oma-btn-deep");
+    let d_ref = dlg.clone();
+    close_btn.connect_clicked(move |_| d_ref.close());
+    btn_row.append(&export_btn);
+    btn_row.append(&close_btn);
+    vbox.append(&btn_row);
+
+    dlg.set_child(Some(&vbox));
+    dlg.present();
 }

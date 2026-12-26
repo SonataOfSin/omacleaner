@@ -101,4 +101,62 @@ impl PrivilegeRunner {
             stderr: String::from_utf8_lossy(&out.stderr).to_string(),
         })
     }
+
+    /// Resolves `omacleaner-cli` preferring `/usr/bin/omacleaner-cli` (bound to Polkit policy
+    /// `org.omarchy.omacleaner.privileged-maintenance`), then sibling binary, then `PATH`.
+    pub fn find_cli_binary() -> Option<std::path::PathBuf> {
+        let sys_bin = std::path::PathBuf::from("/usr/bin/omacleaner-cli");
+        if sys_bin.is_file() {
+            return Some(sys_bin);
+        }
+        if let Ok(curr) = std::env::current_exe() {
+            if let Some(dir) = curr.parent() {
+                let sibling = dir.join("omacleaner-cli");
+                if sibling.is_file() {
+                    return Some(sibling);
+                }
+            }
+        }
+        resolve_binary("omacleaner-cli")
+    }
+
+    /// Executes multiple root-level cleanup categories in a single Polkit `pkexec` authorization
+    /// via `omacleaner-cli privileged-batch`, eliminating repeated password dialogs.
+    pub fn run_privileged_cli_batch(batch_args: &[&str]) -> Result<CommandOutput> {
+        let cli_bin = Self::find_cli_binary()
+            .ok_or_else(|| anyhow!("omacleaner-cli binary not found for privileged batch helper"))?;
+
+        if Self::is_root() {
+            let mut cmd = Command::new(&cli_bin);
+            cmd.arg("--json").arg("privileged-batch").args(batch_args);
+            let out = cmd.output()?;
+            return Ok(CommandOutput {
+                exit_code: out.status.code().unwrap_or(-1),
+                stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+                stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+            });
+        }
+
+        let pkexec_bin = resolve_binary("pkexec").ok_or_else(|| {
+            anyhow!("Polkit 'pkexec' is unavailable to authorize privileged maintenance")
+        })?;
+
+        let mut cmd = Command::new(pkexec_bin);
+        cmd.arg(&cli_bin)
+            .arg("--json")
+            .arg("privileged-batch")
+            .args(batch_args);
+
+        let out = cmd.output()?;
+        let code = out.status.code().unwrap_or(-1);
+        if code == 126 || code == 127 {
+            bail!("Authorization dismissed or denied by Polkit (code {})", code);
+        }
+
+        Ok(CommandOutput {
+            exit_code: code,
+            stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+            stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        })
+    }
 }

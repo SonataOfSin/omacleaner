@@ -1,8 +1,8 @@
 use omacleaner_core::cleaners::pacman::{compare_alpm_versions, parse_arch_pkg_filename};
 use omacleaner_core::{
     compute_sha256_hex, AntivirusEngine, AppConfig, AvScanScope, CategoryId, CleanupEngine,
-    DiskAnalyzer, MaintenanceScheduler, RecommendationEngine, RecommendedAction, ScheduleFrequency,
-    StartupOptimizer, SystemPaths, ThemePalette, ThreatCategory,
+    DiskAnalyzer, HistoryStore, MaintenanceScheduler, RecommendationEngine, RecommendedAction,
+    ScheduleFrequency, StartupOptimizer, SystemDoctor, SystemPaths, ThemePalette, ThreatCategory,
 };
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -260,8 +260,10 @@ fn test_end_to_end_all_10_cleaners_dry_run_locks_and_space_recovery() {
     );
 
     let engine = CleanupEngine::new(paths.clone());
-    let mut cfg = AppConfig::default();
-    cfg.pacman_keep_versions = 2;
+    let cfg = AppConfig {
+        pacman_keep_versions: 2,
+        ..Default::default()
+    };
 
     // Scan all
     let scan1 = engine.scan_all(&cfg, |_| {});
@@ -404,9 +406,11 @@ fn test_disk_analyzer_startup_optimizer_recommendations_and_scheduler() {
 
     // Automatic Maintenance Scheduler test
     let scheduler = MaintenanceScheduler::new(paths.clone());
-    let mut sched_cfg = AppConfig::default();
-    sched_cfg.auto_maintenance_enabled = true;
-    sched_cfg.schedule_frequency = ScheduleFrequency::Daily;
+    let mut sched_cfg = AppConfig {
+        auto_maintenance_enabled: true,
+        schedule_frequency: ScheduleFrequency::Daily,
+        ..Default::default()
+    };
     // Attempt to sneak Trash into auto_clean_categories -> sanitize must strip it!
     sched_cfg.auto_clean_categories.insert(CategoryId::Trash);
 
@@ -571,4 +575,264 @@ fn test_antivirus_sha256_heuristics_hardening_and_quarantine_vault() {
     assert!(av.quarantine_finding(&system_fake).is_err());
     assert!(clean_doc.exists());
 }
+
+#[test]
+fn test_v04_dev_caches_coredumps_containers_and_exclusion_rules() {
+    let tmp = TempDir::new().unwrap();
+    let paths = SystemPaths::sandboxed(tmp.path());
+
+    assert_eq!(CategoryId::ALL.len(), 13);
+
+    // Developer caches + protected developer binaries/credentials
+    let cargo_cache_crate = paths
+        .home
+        .join(".cargo/registry/cache/index.crates.io-6f17d22bba15001f/serde-1.0.crate");
+    let cargo_bin = paths.home.join(".cargo/bin/rg");
+    let cargo_creds = paths.home.join(".cargo/credentials.toml");
+    let npm_cache = paths.home.join(".npm/_cacache/content-v2/sha512/aa/bb");
+    let npmrc = paths.home.join(".npmrc");
+    write_bytes(&cargo_cache_crate, 64_000);
+    write_bytes(&cargo_bin, 16_000);
+    write_bytes(&cargo_creds, 256);
+    write_bytes(&npm_cache, 48_000);
+    write_bytes(&npmrc, 128);
+
+    // Systemd coredumps: 1 stale (10 days old) + 1 fresh (1 hour old, retained by 3-day policy)
+    let stale_core = paths
+        .coredump_dir
+        .join("core.app.1000.deadbeef.1234.000001.zst");
+    let fresh_core = paths
+        .coredump_dir
+        .join("core.app.1000.deadbeef.5678.000002.zst");
+    write_bytes(&stale_core, 120_000);
+    backdate_file(&stale_core, 24 * 10);
+    write_bytes(&fresh_core, 90_000);
+
+    // Container cache mock
+    let container_mock = paths.root.join("var/lib/containers/prune.mock");
+    fs::create_dir_all(container_mock.parent().unwrap()).unwrap();
+    fs::write(
+        &container_mock,
+        "podman:dangling-layer-a1b2:150000\ndocker:buildkit-cache:250000\n",
+    )
+    .unwrap();
+
+    // User exclusion rule protecting npm/_cacache while allowing cargo registry cache to clean
+    let mut excluded_items = BTreeSet::new();
+    excluded_items.insert(paths.home.join(".npm/_cacache").display().to_string());
+    let cfg = AppConfig {
+        coredump_min_age_days: 3,
+        excluded_items,
+        ..Default::default()
+    };
+
+    let engine = CleanupEngine::new(paths.clone());
+    let scan = engine.scan_all(&cfg, |_| {});
+
+    let dev_res = scan
+        .categories
+        .iter()
+        .find(|c| c.category == CategoryId::DeveloperCaches)
+        .unwrap();
+    assert_eq!(dev_res.reclaimable_bytes, 64_000);
+    assert!(dev_res.status_note.contains("excluded"));
+
+    let core_res = scan
+        .categories
+        .iter()
+        .find(|c| c.category == CategoryId::SystemdCoredumps)
+        .unwrap();
+    assert_eq!(core_res.reclaimable_bytes, 120_000);
+
+    let cont_res = scan
+        .categories
+        .iter()
+        .find(|c| c.category == CategoryId::ContainerCache)
+        .unwrap();
+    assert_eq!(cont_res.reclaimable_bytes, 400_000);
+
+    let cats: BTreeSet<CategoryId> = [
+        CategoryId::DeveloperCaches,
+        CategoryId::SystemdCoredumps,
+        CategoryId::ContainerCache,
+    ]
+    .into_iter()
+    .collect();
+    let rep = engine.clean_selected(&cats, &cfg, false, false, "v0.4 Test Clean", |_| {});
+    assert_eq!(rep.total_bytes_freed, 64_000 + 120_000 + 400_000);
+
+    // Excluded npm cache, fresh coredump, cargo binaries, and credentials MUST survive untouched
+    assert!(!cargo_cache_crate.exists());
+    assert!(npm_cache.exists(), "Excluded item must never be cleaned");
+    assert!(cargo_bin.exists());
+    assert!(cargo_creds.exists());
+    assert!(npmrc.exists());
+    assert!(!stale_core.exists());
+    assert!(fresh_core.exists());
+}
+
+#[test]
+fn test_v04_stale_build_artifacts_and_sha256_duplicates_to_trash() {
+    let tmp = TempDir::new().unwrap();
+    let paths = SystemPaths::sandboxed(tmp.path());
+
+    // 1. Stale Rust project (20 days idle) vs active Rust project (fresh) + non-project target/ dir
+    let stale_proj = paths.home.join("Projects/old-daemon");
+    fs::create_dir_all(stale_proj.join("src")).unwrap();
+    fs::write(
+        stale_proj.join("Cargo.toml"),
+        "[package]\nname = \"old-daemon\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(stale_proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    let stale_artifact_bin = stale_proj.join("target/debug/old-daemon");
+    write_bytes(&stale_artifact_bin, 2 * 1024 * 1024);
+    backdate_file(&stale_artifact_bin, 24 * 20);
+    backdate_file(&stale_proj.join("target/debug"), 24 * 20);
+    backdate_file(&stale_proj.join("target"), 24 * 20);
+
+    let fresh_proj = paths.home.join("Projects/live-app");
+    fs::create_dir_all(&fresh_proj).unwrap();
+    fs::write(
+        fresh_proj.join("Cargo.toml"),
+        "[package]\nname = \"live-app\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    write_bytes(&fresh_proj.join("target/debug/live-app"), 2 * 1024 * 1024);
+
+    // Arbitrary folder named "target" WITHOUT an adjacent Cargo.toml must NEVER be accepted
+    let fake_target = paths.home.join("Documents/notes/target");
+    write_bytes(&fake_target.join("important.txt"), 4096);
+    backdate_file(&fake_target, 24 * 60);
+
+    // 2. Duplicate files: two identical 2 MB archives + one same-size file differing by 1 middle byte
+    let mut blob_a = vec![0x5Au8; 2 * 1024 * 1024];
+    blob_a[0] = 0x11;
+    blob_a[1_048_576] = 0x22;
+    let mut blob_different = blob_a.clone();
+    blob_different[1_048_576] = 0x99; // Same head, same tail, same size, different middle byte!
+
+    let dup1 = paths.home.join("Downloads/release-v1.tar.zst");
+    let dup2 = paths.home.join("Documents/backups/release-v1-copy.tar.zst");
+    let non_dup = paths.home.join("Downloads/almost-same.tar.zst");
+    fs::create_dir_all(dup1.parent().unwrap()).unwrap();
+    fs::create_dir_all(dup2.parent().unwrap()).unwrap();
+    fs::write(&dup1, &blob_a).unwrap();
+    fs::write(&dup2, &blob_a).unwrap();
+    fs::write(&non_dup, &blob_different).unwrap();
+
+    let analyzer = DiskAnalyzer::new(paths.clone());
+    let report = analyzer.analyze_detailed(1, 14, 1);
+
+    // Verify only old-daemon/target is flagged stale
+    assert_eq!(report.stale_build_artifacts.len(), 1);
+    assert_eq!(report.stale_build_artifacts[0].project_name, "old-daemon");
+
+    // Verify 3-stage SHA-256 grouped dup1 & dup2 while rejecting non_dup (zero false positives)
+    assert_eq!(report.duplicate_groups.len(), 1);
+    let grp = &report.duplicate_groups[0];
+    assert_eq!(grp.files.len(), 2);
+    assert_eq!(grp.wasted_bytes, 2 * 1024 * 1024);
+    assert_eq!(grp.sha256, compute_sha256_hex(&blob_a));
+
+    // Guarded build clean refuses non-project target/ dir and cleans old-daemon/target while preserving src
+    assert!(analyzer
+        .clean_stale_build_artifact(&fake_target, false)
+        .is_err());
+    assert!(fake_target.join("important.txt").exists());
+
+    let (freed, _items, eco) = analyzer
+        .clean_stale_build_artifact(&stale_proj.join("target"), false)
+        .unwrap();
+    assert!(freed >= 2 * 1024 * 1024);
+    assert!(eco.contains("Rust"));
+    assert!(!stale_proj.join("target").exists());
+    assert!(stale_proj.join("Cargo.toml").exists());
+    assert!(stale_proj.join("src/main.rs").exists());
+
+    // Reversible Freedesktop Trash move on duplicate copy
+    let trashed_dest = analyzer.move_duplicate_to_trash(&dup2).unwrap();
+    assert!(!dup2.exists());
+    assert!(dup1.exists(), "Primary copy must stay intact");
+    assert!(trashed_dest.exists());
+    let trash_name = trashed_dest.file_name().unwrap().to_string_lossy();
+    let trashinfo = paths
+        .trash_dir()
+        .join("info")
+        .join(format!("{trash_name}.trashinfo"));
+    let info_raw = fs::read_to_string(&trashinfo).unwrap();
+    assert!(info_raw.starts_with("[Trash Info]\nPath="));
+    assert!(info_raw.contains("DeletionDate="));
+}
+
+#[test]
+fn test_v04_system_doctor_themes_history_clear_and_scheduled_av() {
+    let tmp = TempDir::new().unwrap();
+    let paths = SystemPaths::sandboxed(tmp.path());
+
+    // Verify all 8 built-in Omarchy 4 theme presets resolve cleanly
+    for id in [
+        "tokyo_night",
+        "catppuccin",
+        "nord",
+        "kanagawa",
+        "matte_black",
+        "rose_pine",
+        "gruvbox_dark",
+        "everforest",
+    ] {
+        let pal = ThemePalette::resolve(&paths, Some(id));
+        assert!(pal.background.starts_with('#'));
+        assert!(pal.accent.starts_with('#'));
+    }
+
+    // Seed an unmerged .pacnew file and an EICAR test threat in ~/Downloads
+    fs::create_dir_all(paths.root.join("etc")).unwrap();
+    fs::write(paths.root.join("etc/pacman.conf.pacnew"), "[options]\n").unwrap();
+    let eicar = concat!(
+        "X5O!P%@AP[4\\PZX54(P^)7CC)7}$EICAR",
+        "-STANDARD-ANTIVIRUS-TEST-FILE!$H+H*"
+    );
+    let eicar_path = paths.home.join("Downloads/eicar.com");
+    fs::create_dir_all(eicar_path.parent().unwrap()).unwrap();
+    fs::write(&eicar_path, eicar).unwrap();
+
+    // Enable scheduled AV scan during maintenance and verify warning injection
+    let cfg = AppConfig {
+        av_auto_scan_on_maintenance: true,
+        ..Default::default()
+    };
+    cfg.save(&paths).unwrap();
+
+    let sched = MaintenanceScheduler::new(paths.clone());
+    let maint_rep = sched.run_auto_maintenance(false);
+    assert!(
+        maint_rep
+            .warnings
+            .iter()
+            .any(|w| w.contains("Security Shield detected")),
+        "Scheduled maintenance must surface AV threat alert when av_auto_scan_on_maintenance is true"
+    );
+
+    // SystemDoctor 8-point diagnostics, Markdown export, and single-shot Quickshell summary
+    let doctor = SystemDoctor::new(paths.clone());
+    let health = doctor.diagnose(&cfg);
+    assert_eq!(health.checks.len(), 8);
+    assert_eq!(health.pacnew_files.len(), 1);
+    let md = health.to_markdown();
+    assert!(md.contains("# OmaCleaner System Health & Security Report"));
+    assert!(md.contains("pacman.conf.pacnew"));
+
+    let summary = doctor.quick_summary(&cfg);
+    assert_eq!(summary.scan.categories.len(), 13);
+    assert_eq!(summary.av.report.active_engines.len(), 8);
+
+    // HistoryStore::clear_entries clears JSON entries while preserving audit log
+    let store = HistoryStore::new(paths);
+    assert!(!store.load_entries().is_empty());
+    store.clear_entries().unwrap();
+    assert!(store.load_entries().is_empty());
+    assert!(!store.read_recent_logs(10).is_empty());
+}
+
 

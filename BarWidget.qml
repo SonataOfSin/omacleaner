@@ -11,7 +11,7 @@ BarWidget {
     readonly property bool popoutSwitchClosing: panelLoader.item ? panelLoader.item.popoutSwitchClosing === true : false
 
     property string barLabel: "Clean"
-    property string tooltipSummary: "OmaCleaner — Click to inspect storage & clean caches"
+    property string tooltipSummary: "OmaCleaner — Click to inspect storage, clean caches & run 8-layer Security Shield"
     property string pluginDir: {
         var resolved = Qt.resolvedUrl(".").toString()
         if (resolved.indexOf("file://") === 0)
@@ -62,6 +62,27 @@ BarWidget {
         return Math.max(1, Math.round(bytes / 1024)) + " KB"
     }
 
+    function applySummary(parsed) {
+        if (!parsed)
+            return
+        var scan = parsed.scan || parsed
+        var total = scan.total_reclaimable_bytes || 0
+        var quick = scan.quick_clean_bytes || 0
+        var avRep = parsed.av && parsed.av.report ? parsed.av.report : null
+        var threats = avRep && avRep.findings ? avRep.findings.length : 0
+        var score = avRep && avRep.security_score !== undefined ? avRep.security_score : 100
+
+        if (threats > 0) {
+            root.barLabel = "⚠ " + threats + " | " + root.formatShortBytes(total)
+            root.tooltipSummary = "OmaCleaner Shield (" + score + "/100) — " + threats + " security finding(s), " + root.formatShortBytes(total) + " recoverable"
+        } else {
+            root.barLabel = root.formatShortBytes(total)
+            root.tooltipSummary = total > 0
+                ? "OmaCleaner — " + root.formatShortBytes(total) + " recoverable (" + root.formatShortBytes(quick) + " Quick Clean) • Shield: " + score + "/100"
+                : "OmaCleaner — System clean • 8-Layer Shield: " + score + "/100"
+        }
+    }
+
     function refreshSummary() {
         if (summaryProc.running)
             return
@@ -83,12 +104,10 @@ BarWidget {
             "if [ -z \"$BIN\" ] && [ -x \"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\" ]; then BIN=\"${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build/release/omacleaner-cli\"; fi; " +
             "if [ -z \"$BIN\" ] && [ -x \"$1/target/release/omacleaner-cli\" ]; then BIN=\"$1/target/release/omacleaner-cli\"; fi; " +
             "if [ -n \"$BIN\" ]; then " +
-            "  SCAN=$(\"$BIN\" scan --json 2>/dev/null); " +
-            "  AV=$(\"$BIN\" av --quick --json 2>/dev/null); " +
-            "  printf '{\"scan\":%s,\"av\":%s}\n' \"${SCAN:-null}\" \"${AV:-null}\"; " +
+            "  exec \"$BIN\" summary --json 2>/dev/null; " +
             "else " +
             "  C=$(du -sb \"$HOME/.cache\" 2>/dev/null | awk '{print $1}'); " +
-            "  echo \"{\\\"scan\\\":{\\\"total_reclaimable_bytes\\\":${C:-0},\\\"quick_clean_bytes\\\":${C:-0}},\\\"av\\\":null,\\\"fallback\\\":true}\"; " +
+            "  printf '{\"scan\":{\"total_reclaimable_bytes\":%s,\"quick_clean_bytes\":%s},\"av\":null,\"fallback\":true}\\n' \"${C:-0}\" \"${C:-0}\"; " +
             "fi",
             "sh", root.pluginDir
         ]
@@ -102,23 +121,7 @@ BarWidget {
             if (exitCode !== 0 || !summaryProc.stdoutBuf)
                 return
             try {
-                var parsed = JSON.parse(summaryProc.stdoutBuf)
-                var scan = parsed.scan || parsed
-                var total = scan.total_reclaimable_bytes || 0
-                var quick = scan.quick_clean_bytes || 0
-                var avRep = parsed.av && parsed.av.report ? parsed.av.report : null
-                var threats = avRep && avRep.findings ? avRep.findings.length : 0
-                var score = avRep && avRep.security_score !== undefined ? avRep.security_score : 100
-
-                if (threats > 0) {
-                    root.barLabel = "⚠ " + threats + " | " + root.formatShortBytes(total)
-                    root.tooltipSummary = "OmaCleaner Shield (" + score + "/100) — " + threats + " security finding(s), " + root.formatShortBytes(total) + " recoverable"
-                } else {
-                    root.barLabel = root.formatShortBytes(total)
-                    root.tooltipSummary = total > 0
-                        ? "OmaCleaner — " + root.formatShortBytes(total) + " recoverable (" + root.formatShortBytes(quick) + " Quick Clean) • Shield: " + score + "/100"
-                        : "OmaCleaner — System clean • Shield: " + score + "/100"
-                }
+                root.applySummary(JSON.parse(summaryProc.stdoutBuf))
             } catch (e) {
                 root.barLabel = "Clean"
             }
@@ -126,7 +129,9 @@ BarWidget {
     }
 
     Timer {
-        interval: 300000
+        interval: (typeof settings !== "undefined" && settings && Number(settings.refreshIntervalSec) >= 60)
+            ? Math.min(3600, Number(settings.refreshIntervalSec)) * 1000
+            : 300000
         running: true
         repeat: true
         triggeredOnStart: true

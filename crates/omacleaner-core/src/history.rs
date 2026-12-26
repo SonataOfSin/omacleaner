@@ -108,4 +108,15 @@ impl HistoryStore {
         let start = all.len().saturating_sub(max_lines);
         all[start..].to_vec()
     }
+
+    pub fn clear_entries(&self) -> Result<()> {
+        if self.history_file().exists() {
+            fs::write(self.history_file(), "[]\n")?;
+        }
+        let _ = self.append_audit_log(&format!(
+            "[{}] HISTORY-CLEARED by user",
+            Utc::now().to_rfc3339()
+        ));
+        Ok(())
+    }
 }

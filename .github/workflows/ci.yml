@@ -1,0 +1,64 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check-test-build:
+    name: Rust Check, Clippy, Sandbox Tests & Headless GTK4 Tour
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain with clippy
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo registry & build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install GTK4, libadwaita, and Xvfb packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libgtk-4-dev \
+            libadwaita-1-dev \
+            xvfb \
+            xauth
+
+      - name: Validate shell installer syntax
+        run: bash -n install.sh
+
+      - name: Verify locked workspace check
+        run: cargo check --locked --workspace
+
+      - name: Run Clippy with warnings denied
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run workspace integration & EDR sandbox tests
+        run: cargo test --locked --workspace
+
+      - name: Build release binaries (--locked)
+        run: cargo build --release --locked --workspace
+
+      - name: Smoke-test CLI & headless GTK4 7-tab screenshot tour
+        run: |
+          SANDBOX_DIR="$(mktemp -d)"
+          TOUR_DIR="$(mktemp -d)"
+          export OMACLEANER_SANDBOX_ROOT="$SANDBOX_DIR"
+          ./target/release/omacleaner-cli status
+          ./target/release/omacleaner-cli summary --json > /dev/null
+          ./target/release/omacleaner-cli doctor
+          xvfb-run -a ./target/release/omacleaner --screenshot-tour "$TOUR_DIR"
+          test -s "$TOUR_DIR/01_dashboard.png"
+          test -s "$TOUR_DIR/07_cleanup_history.png"
+          rm -rf "$SANDBOX_DIR" "$TOUR_DIR"

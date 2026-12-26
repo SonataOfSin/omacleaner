@@ -165,6 +165,7 @@ impl MaintenanceScheduler {
 
     /// Runs unattended automatic maintenance strictly for low-risk, explicitly enabled categories
     /// that do not require interactive confirmation or interactive Polkit prompts unless running as root/sandbox.
+    /// Also executes an automatic Quick Security Shield check when `av_auto_scan_on_maintenance` is enabled.
     pub fn run_auto_maintenance(&self, dry_run: bool) -> CleanExecutionReport {
         let mut config = AppConfig::load(&self.paths);
         config.sanitize();
@@ -178,14 +179,59 @@ impl MaintenanceScheduler {
             .filter(|c| !c.requires_root() || engine.env.is_root || engine.paths.is_sandboxed)
             .collect();
 
-        engine.clean_selected(
+        let mut report = engine.clean_selected(
             &safe_categories,
             &config,
             dry_run,
             false, // NEVER grant high-risk confirmation during unattended runs
             "Scheduled Maintenance",
             |_| {},
-        )
+        );
+
+        if config.av_auto_scan_on_maintenance {
+            let av = crate::antivirus::AntivirusEngine::new(self.paths.clone());
+            let av_rep = av.scan(crate::antivirus::AvScanScope::QuickScan, &config, |_| {});
+            let threat_count = av_rep
+                .findings
+                .iter()
+                .filter(|f| {
+                    !matches!(
+                        f.category,
+                        crate::antivirus::ThreatCategory::InsecurePermission
+                    )
+                })
+                .count();
+
+            if threat_count > 0 {
+                let alert = format!(
+                    "Security Shield detected {threat_count} threat(s) during scheduled maintenance (Score: {}/100). Open OmaCleaner to review.",
+                    av_rep.security_score
+                );
+                report.warnings.push(alert.clone());
+                let _ = engine.history.append_audit_log(&format!(
+                    "[{}] AUTO-MAINT-SECURITY-ALERT threats={} score={}",
+                    chrono::Utc::now().to_rfc3339(),
+                    threat_count,
+                    av_rep.security_score
+                ));
+                if !self.paths.is_sandboxed && self.env.has_notify_send && !dry_run {
+                    let _ = PrivilegeRunner::run_user(
+                        "notify-send",
+                        &[
+                            "-u",
+                            "critical",
+                            "-a",
+                            "OmaCleaner",
+                            "OmaCleaner Security Alert",
+                            &alert,
+                        ],
+                        &[],
+                    );
+                }
+            }
+        }
+
+        report
     }
 }
 

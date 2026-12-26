@@ -7,6 +7,21 @@ APP_DIR="${HOME}/.local/share/applications"
 ICON_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 BUILD_DIR="${XDG_CACHE_HOME:-$HOME/.cache}/omacleaner-build"
 
+if [[ "${1:-}" == "--uninstall" || "${1:-}" == "uninstall" ]]; then
+    echo "=== Removing user-local OmaCleaner binaries & desktop launcher ==="
+    rm -f "$BIN_DIR/omacleaner" \
+          "$BIN_DIR/omacleaner-cli" \
+          "$APP_DIR/org.omarchy.OmaCleaner.desktop" \
+          "$ICON_DIR/org.omarchy.OmaCleaner.svg"
+    rm -rf "$BUILD_DIR"
+    if command -v update-desktop-database >/dev/null 2>&1; then
+        update-desktop-database "$APP_DIR" 2>/dev/null || true
+    fi
+    echo "Removed user-local OmaCleaner binaries, icon, launcher, and build cache."
+    echo "(User config in ~/.config/omacleaner and logs/quarantine in ~/.local/share/omacleaner were preserved.)"
+    exit 0
+fi
+
 echo "=== OmaCleaner Installer ==="
 echo "Source directory : $SCRIPT_DIR"
 echo "Build cache dir  : $BUILD_DIR"

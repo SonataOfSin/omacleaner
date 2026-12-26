@@ -149,7 +149,7 @@ impl StartupOptimizer {
             services.extend(scan_proc_background_processes(&self.paths));
         }
 
-        services.sort_by(|a, b| b.memory_bytes.cmp(&a.memory_bytes));
+        services.sort_by_key(|a| std::cmp::Reverse(a.memory_bytes));
         services.truncate(40);
         services
     }
@@ -161,7 +161,7 @@ impl StartupOptimizer {
         let user_dir = self.paths.user_autostart_dir();
         let sys_dir = &self.paths.system_autostart_dir;
 
-        for (is_user, dir) in [(true, &user_dir), (false, sys_dir)] {
+        for dir in [&user_dir, sys_dir] {
             let Ok(rd) = fs::read_dir(dir) else {
                 continue;
             };
@@ -177,12 +177,7 @@ impl StartupOptimizer {
                     continue;
                 }
                 let user_target = user_dir.join(fname);
-                let origin = if is_user {
-                    path.clone()
-                } else {
-                    path.clone()
-                };
-                if let Some(parsed) = parse_desktop_entry(&path, &user_target, &origin) {
+                if let Some(parsed) = parse_desktop_entry(&path, &user_target, &path) {
                     out.push(parsed);
                 }
             }
@@ -443,7 +438,7 @@ fn query_systemd_services(user_scope: bool) -> Vec<BackgroundServiceInfo> {
         return Vec::new();
     }
 
-    let mut units = Vec::new();
+    let mut raw_units: Vec<(String, String, String)> = Vec::new();
     for line in out.stdout.lines() {
         let trimmed = line.trim_start_matches('●').trim();
         if trimmed.is_empty() {
@@ -457,16 +452,23 @@ fn query_systemd_services(user_scope: bool) -> Vec<BackgroundServiceInfo> {
         let active = parts.next().unwrap_or("active").to_string();
         let _sub = parts.next();
         let desc: String = parts.collect::<Vec<&str>>().join(" ");
+        raw_units.push((unit_name.to_string(), active, desc));
+    }
 
-        let (mem, cpu_ms) = query_unit_metrics(unit_name, user_scope);
-        let critical = SafetyGuard::is_protected_service(unit_name);
+    let unit_names: Vec<&str> = raw_units.iter().map(|(u, _, _)| u.as_str()).collect();
+    let metrics = query_unit_metrics_batch(&unit_names, user_scope);
+
+    let mut units = Vec::with_capacity(raw_units.len());
+    for (unit_name, active, desc) in raw_units {
+        let (mem, cpu_ms) = metrics.get(&unit_name).copied().unwrap_or((0, 0));
+        let critical = SafetyGuard::is_protected_service(&unit_name);
         units.push(BackgroundServiceInfo {
-            unit_name: unit_name.to_string(),
             description: if desc.is_empty() {
-                unit_name.to_string()
+                unit_name.clone()
             } else {
                 desc
             },
+            unit_name,
             scope: if user_scope {
                 "user".to_string()
             } else {
@@ -482,33 +484,57 @@ fn query_systemd_services(user_scope: bool) -> Vec<BackgroundServiceInfo> {
     units
 }
 
-fn query_unit_metrics(unit: &str, user_scope: bool) -> (u64, u64) {
-    let mut args = Vec::new();
+fn query_unit_metrics_batch(
+    units: &[&str],
+    user_scope: bool,
+) -> std::collections::HashMap<String, (u64, u64)> {
+    let mut map = std::collections::HashMap::new();
+    if units.is_empty() {
+        return map;
+    }
+    let mut args = Vec::with_capacity(units.len() + 4);
     if user_scope {
         args.push("--user");
     }
-    args.extend(["show", unit, "--property=MemoryCurrent,CPUUsageNSec"]);
+    args.push("show");
+    args.push("--property=Id,MemoryCurrent,CPUUsageNSec");
+    args.extend_from_slice(units);
+
     let Ok(out) = PrivilegeRunner::run_user("systemctl", &args, &[("LC_ALL", "C")]) else {
-        return (0, 0);
+        return map;
     };
-    let mut mem = 0u64;
-    let mut cpu_ms = 0u64;
-    for line in out.stdout.lines() {
-        if let Some(v) = line.strip_prefix("MemoryCurrent=") {
+
+    let mut cur_id: Option<String> = None;
+    let mut cur_mem = 0u64;
+    let mut cur_cpu_ms = 0u64;
+
+    for line in out.stdout.lines().chain(std::iter::once("")) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            if let Some(id) = cur_id.take() {
+                map.insert(id, (cur_mem, cur_cpu_ms));
+            }
+            cur_mem = 0;
+            cur_cpu_ms = 0;
+            continue;
+        }
+        if let Some(v) = trimmed.strip_prefix("Id=") {
+            cur_id = Some(v.trim().to_string());
+        } else if let Some(v) = trimmed.strip_prefix("MemoryCurrent=") {
             if let Ok(parsed) = v.trim().parse::<u64>() {
                 if parsed < u64::MAX / 2 {
-                    mem = parsed;
+                    cur_mem = parsed;
                 }
             }
-        } else if let Some(v) = line.strip_prefix("CPUUsageNSec=") {
+        } else if let Some(v) = trimmed.strip_prefix("CPUUsageNSec=") {
             if let Ok(ns) = v.trim().parse::<u64>() {
                 if ns < u64::MAX / 2 {
-                    cpu_ms = ns / 1_000_000;
+                    cur_cpu_ms = ns / 1_000_000;
                 }
             }
         }
     }
-    (mem, cpu_ms)
+    map
 }
 
 fn scan_proc_background_processes(paths: &SystemPaths) -> Vec<BackgroundServiceInfo> {

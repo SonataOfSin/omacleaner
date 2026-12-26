@@ -109,7 +109,7 @@ pub struct SafetyGuard {
 
 impl SafetyGuard {
     pub fn new(paths: SystemPaths) -> Self {
-        let allowed_roots = vec![
+        let mut allowed_roots = vec![
             paths.cache_dir.clone(),
             paths.trash_dir(),
             paths.tmp_dir.clone(),
@@ -117,7 +117,11 @@ impl SafetyGuard {
             paths.pacman_pkg_cache.clone(),
             paths.journal_dir.clone(),
             paths.flatpak_user_app_dir.clone(),
+            paths.coredump_dir.clone(),
         ];
+        for (_label, dev_cache_root) in paths.developer_cache_roots() {
+            allowed_roots.push(dev_cache_root);
+        }
 
         // Personal & critical OS locations that are strictly off-limits even if symlinked
         let mut protected_prefixes = vec![
@@ -138,6 +142,12 @@ impl SafetyGuard {
             paths.home.join(".gnupg"),
             paths.home.join(".password-store"),
             paths.home.join(".mozilla"),
+            paths.home.join(".cargo/bin"),
+            paths.home.join(".cargo/credentials"),
+            paths.home.join(".cargo/credentials.toml"),
+            paths.home.join(".cargo/config.toml"),
+            paths.home.join(".npmrc"),
+            paths.home.join(".pypirc"),
             paths.config_dir.clone(),
             paths.state_dir.clone(),
             paths.data_dir.join("keyrings"),
@@ -286,6 +296,246 @@ impl SafetyGuard {
         Ok(())
     }
 
+    /// Validates an explicitly user-selected regenerable project build directory
+    /// (such as `<project>/target` next to `Cargo.toml` or `<project>/node_modules` next to `package.json`).
+    /// Never runs automatically during Quick/Deep Clean — only via explicit user action on a verified project artifact.
+    pub fn validate_build_artifact_dir(&self, target: &Path) -> Result<&'static str, SafetyError> {
+        if !target.is_absolute() || target.as_os_str().is_empty() {
+            return Err(SafetyError::RelativeOrEmptyPath(target.to_path_buf()));
+        }
+        for comp in target.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(SafetyError::TraversalDetected(target.to_path_buf()));
+            }
+        }
+        if !target.starts_with(&self.paths.home) || target == self.paths.home {
+            return Err(SafetyError::OutsideAllowedRoots(target.to_path_buf()));
+        }
+        // Never touch hidden config/security trees
+        for forbidden in [
+            self.paths.home.join(".ssh"),
+            self.paths.home.join(".gnupg"),
+            self.paths.config_dir.clone(),
+            self.paths.data_dir.clone(),
+            self.paths.state_dir.clone(),
+            self.paths.home.join(".cargo"),
+            self.paths.home.join(".rustup"),
+        ] {
+            if target == forbidden || target.starts_with(&forbidden) {
+                return Err(SafetyError::ProtectedPath(target.to_path_buf()));
+            }
+        }
+
+        let meta = fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(SafetyError::ProtectedPath(target.to_path_buf()));
+        }
+
+        let dir_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| SafetyError::ProtectedPath(target.to_path_buf()))?;
+        let parent = target
+            .parent()
+            .ok_or_else(|| SafetyError::ProtectedPath(target.to_path_buf()))?;
+
+        // Require an adjacent project manifest proving this is a regenerable build output directory
+        let kind = match dir_name {
+            "target" if parent.join("Cargo.toml").is_file() => "Rust / Cargo (target/)",
+            "node_modules" if parent.join("package.json").is_file() => "Node.js (node_modules/)",
+            ".next" if parent.join("package.json").is_file() => "Next.js (.next/)",
+            ".nuxt" if parent.join("package.json").is_file() => "Nuxt (.nuxt/)",
+            ".turbo" if parent.join("package.json").is_file() => "Turborepo (.turbo/)",
+            "__pycache__" | ".pytest_cache" | ".mypy_cache" | ".ruff_cache" => {
+                "Python Bytecode / Tool Cache"
+            }
+            ".gradle"
+                if parent.join("build.gradle").is_file()
+                    || parent.join("build.gradle.kts").is_file()
+                    || parent.join("settings.gradle").is_file()
+                    || parent.join("settings.gradle.kts").is_file() =>
+            {
+                "Gradle Project Cache (.gradle/)"
+            }
+            "build" if parent.join("CMakeLists.txt").is_file() && target.join("CMakeCache.txt").is_file() => {
+                "CMake Build Tree (build/)"
+            }
+            "zig-cache" | ".zig-cache" if parent.join("build.zig").is_file() => {
+                "Zig Build Cache"
+            }
+            _ => return Err(SafetyError::ProtectedPath(target.to_path_buf())),
+        };
+
+        Ok(kind)
+    }
+
+    /// Safely deletes an explicitly confirmed project build artifact directory without following symlinks.
+    pub fn safe_delete_build_artifact(
+        &self,
+        target: &Path,
+        dry_run: bool,
+    ) -> Result<(u64, usize), SafetyError> {
+        self.validate_build_artifact_dir(target)?;
+        self.delete_validated_build_tree_no_follow(target, target, dry_run)
+    }
+
+    fn delete_validated_build_tree_no_follow(
+        &self,
+        artifact_root: &Path,
+        dir: &Path,
+        dry_run: bool,
+    ) -> Result<(u64, usize), SafetyError> {
+        if !dir.starts_with(artifact_root) {
+            return Err(SafetyError::OutsideAllowedRoots(dir.to_path_buf()));
+        }
+        let mut total_bytes = 0u64;
+        let mut total_items = 0usize;
+
+        let entries = match fs::read_dir(dir) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((0, 0)),
+            Err(source) => {
+                return Err(SafetyError::Io {
+                    path: dir.to_path_buf(),
+                    source,
+                })
+            }
+        };
+
+        for entry_res in entries {
+            let entry = entry_res.map_err(|source| SafetyError::Io {
+                path: dir.to_path_buf(),
+                source,
+            })?;
+            let child_path = entry.path();
+            if !child_path.starts_with(artifact_root) {
+                return Err(SafetyError::OutsideAllowedRoots(child_path));
+            }
+            let meta = fs::symlink_metadata(&child_path).map_err(|source| SafetyError::Io {
+                path: child_path.clone(),
+                source,
+            })?;
+            let ft = meta.file_type();
+            if ft.is_symlink() || ft.is_file() {
+                let bytes = file_allocated_or_len(&meta);
+                if !dry_run {
+                    fs::remove_file(&child_path).map_err(|source| SafetyError::Io {
+                        path: child_path,
+                        source,
+                    })?;
+                }
+                total_bytes = total_bytes.saturating_add(bytes);
+                total_items += 1;
+            } else if ft.is_dir() {
+                let (b, i) =
+                    self.delete_validated_build_tree_no_follow(artifact_root, &child_path, dry_run)?;
+                total_bytes = total_bytes.saturating_add(b);
+                total_items += i;
+            }
+        }
+
+        if !dry_run {
+            let _ = fs::remove_dir(dir);
+        }
+
+        Ok((total_bytes, total_items.max(1)))
+    }
+
+    /// Moves an explicitly selected user file (e.g., a verified duplicate copy) into the
+    /// Freedesktop.org Trash (`~/.local/share/Trash/{files,info}`) instead of permanently unlinking it,
+    /// so the user can restore it anytime from their file manager.
+    pub fn move_user_file_to_trash(&self, target: &Path) -> Result<PathBuf, SafetyError> {
+        if !target.is_absolute() || target.as_os_str().is_empty() {
+            return Err(SafetyError::RelativeOrEmptyPath(target.to_path_buf()));
+        }
+        for comp in target.components() {
+            if matches!(comp, Component::ParentDir) {
+                return Err(SafetyError::TraversalDetected(target.to_path_buf()));
+            }
+        }
+        if !target.starts_with(&self.paths.home) {
+            return Err(SafetyError::OutsideAllowedRoots(target.to_path_buf()));
+        }
+
+        // Never allow trashing SSH/GPG keys, dotfiles/configs, or files already inside Trash/Quarantine
+        for forbidden in [
+            self.paths.home.join(".ssh"),
+            self.paths.home.join(".gnupg"),
+            self.paths.home.join(".password-store"),
+            self.paths.config_dir.clone(),
+            self.paths.state_dir.clone(),
+            self.paths.data_dir.clone(),
+        ] {
+            if target == forbidden || target.starts_with(&forbidden) {
+                return Err(SafetyError::ProtectedPath(target.to_path_buf()));
+            }
+        }
+
+        let meta = fs::symlink_metadata(target).map_err(|source| SafetyError::Io {
+            path: target.to_path_buf(),
+            source,
+        })?;
+        if !meta.file_type().is_file() {
+            return Err(SafetyError::ProtectedPath(target.to_path_buf()));
+        }
+
+        let trash_files = self.paths.trash_dir().join("files");
+        let trash_info = self.paths.trash_dir().join("info");
+        fs::create_dir_all(&trash_files).map_err(|source| SafetyError::Io {
+            path: trash_files.clone(),
+            source,
+        })?;
+        fs::create_dir_all(&trash_info).map_err(|source| SafetyError::Io {
+            path: trash_info.clone(),
+            source,
+        })?;
+
+        let orig_name = target
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("duplicate_file");
+
+        // Find collision-free name inside Trash
+        let mut chosen_name = orig_name.to_string();
+        let mut counter = 1u32;
+        while trash_files.join(&chosen_name).exists()
+            || trash_info.join(format!("{chosen_name}.trashinfo")).exists()
+        {
+            chosen_name = format!("{orig_name}.{counter}");
+            counter += 1;
+        }
+
+        let dest_file = trash_files.join(&chosen_name);
+        let dest_info = trash_info.join(format!("{chosen_name}.trashinfo"));
+        let deletion_date = chrono::Utc::now().format("%Y-%m-%dT%H:%M:%S").to_string();
+        let encoded_path = percent_encode_trash_path(&target.to_string_lossy());
+        let info_body = format!(
+            "[Trash Info]\nPath={encoded_path}\nDeletionDate={deletion_date}\n"
+        );
+
+        fs::write(&dest_info, info_body).map_err(|source| SafetyError::Io {
+            path: dest_info.clone(),
+            source,
+        })?;
+
+        if fs::rename(target, &dest_file).is_err() {
+            // Fallback for cross-mount moves
+            fs::copy(target, &dest_file).map_err(|source| SafetyError::Io {
+                path: dest_file.clone(),
+                source,
+            })?;
+            fs::remove_file(target).map_err(|source| SafetyError::Io {
+                path: target.to_path_buf(),
+                source,
+            })?;
+        }
+
+        Ok(dest_file)
+    }
+
     /// Safely deletes a validated file or directory tree WITHOUT ever following symlinks
     /// into directories (`symlink_metadata`), returning `(bytes_freed, items_deleted)`.
     /// Never invokes `rm -rf`.
@@ -325,6 +575,14 @@ impl SafetyGuard {
 
     fn delete_dir_recursive(&self, dir: &Path, dry_run: bool) -> Result<(u64, usize), SafetyError> {
         self.validate_delete_target(dir)?;
+        self.delete_unvalidated_tree_no_follow(dir, dry_run)
+    }
+
+    fn delete_unvalidated_tree_no_follow(
+        &self,
+        dir: &Path,
+        dry_run: bool,
+    ) -> Result<(u64, usize), SafetyError> {
         let mut total_bytes = 0u64;
         let mut total_items = 0usize;
 
@@ -345,7 +603,11 @@ impl SafetyGuard {
                 source,
             })?;
             let child_path = entry.path();
-            self.validate_delete_target(&child_path)?;
+            for protected in &self.protected_prefixes {
+                if child_path == *protected || child_path.starts_with(protected) {
+                    return Err(SafetyError::ProtectedPath(child_path));
+                }
+            }
 
             let meta = fs::symlink_metadata(&child_path).map_err(|source| SafetyError::Io {
                 path: child_path.clone(),
@@ -364,7 +626,7 @@ impl SafetyGuard {
                 total_bytes = total_bytes.saturating_add(bytes);
                 total_items += 1;
             } else if ft.is_dir() {
-                let (b, i) = self.delete_dir_recursive(&child_path, dry_run)?;
+                let (b, i) = self.delete_unvalidated_tree_no_follow(&child_path, dry_run)?;
                 total_bytes = total_bytes.saturating_add(b);
                 total_items += i;
             }
@@ -377,6 +639,18 @@ impl SafetyGuard {
 
         Ok((total_bytes, total_items.max(1)))
     }
+}
+
+fn percent_encode_trash_path(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
 }
 
 /// Computes actual disk bytes occupied by a file (preferring `len()`, while handling sparse files cleanly).

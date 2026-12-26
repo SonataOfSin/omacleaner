@@ -20,6 +20,7 @@ pub struct SystemPaths {
     pub var_tmp_dir: PathBuf,
     pub system_autostart_dir: PathBuf,
     pub flatpak_user_app_dir: PathBuf,
+    pub coredump_dir: PathBuf,
     pub is_sandboxed: bool,
 }
 
@@ -74,6 +75,7 @@ impl SystemPaths {
             var_tmp_dir: PathBuf::from("/var/tmp"),
             system_autostart_dir: PathBuf::from("/etc/xdg/autostart"),
             flatpak_user_app_dir,
+            coredump_dir: PathBuf::from("/var/lib/systemd/coredump"),
             is_sandboxed: false,
         }
     }
@@ -95,6 +97,7 @@ impl SystemPaths {
             tmp_dir: root.join("tmp"),
             var_tmp_dir: root.join("var/tmp"),
             system_autostart_dir: root.join("etc/xdg/autostart"),
+            coredump_dir: root.join("var/lib/systemd/coredump"),
             root,
             home,
             cache_dir,
@@ -144,5 +147,24 @@ impl SystemPaths {
 
     pub fn custom_signatures_file(&self) -> PathBuf {
         self.app_data_dir().join("signatures.json")
+    }
+
+    pub fn integrity_baseline_file(&self) -> PathBuf {
+        self.app_data_dir().join("integrity_baseline.json")
+    }
+
+    /// Explicitly allowlisted developer package-manager download/tarball cache directories
+    /// outside `~/.cache` (never including `bin/`, credentials, or installed toolchains).
+    pub fn developer_cache_roots(&self) -> Vec<(&'static str, PathBuf)> {
+        vec![
+            ("Cargo Crate Archive Cache", self.home.join(".cargo/registry/cache")),
+            ("npm Content Cache (_cacache)", self.home.join(".npm/_cacache")),
+            ("npm Debug Logs (_logs)", self.home.join(".npm/_logs")),
+            ("Bun Package Install Cache", self.home.join(".bun/install/cache")),
+            ("Gradle Artifact Cache", self.home.join(".gradle/caches/modules-2/files-2.1")),
+            ("Gradle Wrapper Download Cache", self.home.join(".gradle/wrapper/dists")),
+            ("Composer Package Cache", self.home.join(".composer/cache")),
+            ("Maven Repository Download Cache", self.home.join(".m2/repository/.cache")),
+        ]
     }
 }

@@ -71,7 +71,7 @@ pub fn scan_aur_cache(paths: &SystemPaths, env: &EnvironmentInfo) -> CategorySca
         }
     }
 
-    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let status_note = if items.is_empty() {
         "AUR helper cache is clean".to_string()
     } else {

@@ -23,6 +23,11 @@ pub struct EnvironmentInfo {
     pub has_omarchy_cli: bool,
     pub has_clamscan: bool,
     pub has_freshclam: bool,
+    pub has_docker: bool,
+    pub has_podman: bool,
+    pub has_coredumpctl: bool,
+    pub has_notify_send: bool,
+    pub has_btrfs: bool,
     pub is_root: bool,
 }
 
@@ -100,6 +105,11 @@ impl EnvironmentInfo {
             has_omarchy_cli,
             has_clamscan: binary_exists("clamscan", paths),
             has_freshclam: binary_exists("freshclam", paths),
+            has_docker: binary_exists("docker", paths),
+            has_podman: binary_exists("podman", paths),
+            has_coredumpctl: binary_exists("coredumpctl", paths),
+            has_notify_send: binary_exists("notify-send", paths),
+            has_btrfs: binary_exists("btrfs", paths) || paths.root.join(".snapshots").exists(),
             is_root,
         }
     }

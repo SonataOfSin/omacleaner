@@ -245,14 +245,18 @@ pub fn scan_orphaned_packages(paths: &SystemPaths, env: &EnvironmentInfo) -> Cat
         };
     };
 
+    let candidates: Vec<&str> = out
+        .stdout
+        .lines()
+        .map(str::trim)
+        .filter(|pkg| !pkg.is_empty() && !SafetyGuard::is_protected_package(pkg))
+        .collect();
+
+    let sizes = query_pacman_installed_sizes_batch(&candidates);
     let mut items = Vec::new();
     let mut total_bytes = 0u64;
-    for line in out.stdout.lines() {
-        let pkg = line.trim();
-        if pkg.is_empty() || SafetyGuard::is_protected_package(pkg) {
-            continue;
-        }
-        let size = query_pacman_installed_size(pkg).unwrap_or(0);
+    for pkg in candidates {
+        let size = sizes.get(pkg).copied().unwrap_or(0);
         total_bytes = total_bytes.saturating_add(size);
         items.push(ScanItem {
             label: pkg.to_string(),
@@ -367,15 +371,33 @@ pub fn clean_orphaned_packages(
     ))
 }
 
-fn query_pacman_installed_size(pkg: &str) -> Option<u64> {
-    let out = PrivilegeRunner::run_user("pacman", &["-Qi", pkg], &[("LC_ALL", "C")]).ok()?;
+fn query_pacman_installed_sizes_batch(pkgs: &[&str]) -> BTreeMap<String, u64> {
+    let mut map = BTreeMap::new();
+    if pkgs.is_empty() {
+        return map;
+    }
+    let mut args = Vec::with_capacity(pkgs.len() + 1);
+    args.push("-Qi");
+    args.extend_from_slice(pkgs);
+    let Ok(out) = PrivilegeRunner::run_user("pacman", &args, &[("LC_ALL", "C")]) else {
+        return map;
+    };
+
+    let mut current_name: Option<String> = None;
     for line in out.stdout.lines() {
-        if let Some(rest) = line.strip_prefix("Installed Size") {
-            let val_part = rest.split(':').nth(1)?.trim();
-            return parse_human_size(val_part);
+        if let Some(rest) = line.strip_prefix("Name") {
+            if let Some(val) = rest.split(':').nth(1) {
+                current_name = Some(val.trim().to_string());
+            }
+        } else if let Some(rest) = line.strip_prefix("Installed Size") {
+            if let (Some(name), Some(val)) = (current_name.take(), rest.split(':').nth(1)) {
+                if let Some(sz) = parse_human_size(val.trim()) {
+                    map.insert(name, sz);
+                }
+            }
         }
     }
-    None
+    map
 }
 
 pub fn parse_human_size(text: &str) -> Option<u64> {
@@ -449,7 +471,7 @@ fn find_evictable_pkg_archives(cache_dir: &Path, keep_versions: usize) -> (Vec<P
         }
     }
 
-    evictable.sort_by(|a, b| b.total_bytes.cmp(&a.total_bytes));
+    evictable.sort_by_key(|a| std::cmp::Reverse(a.total_bytes));
     (evictable, total_inspected)
 }
 

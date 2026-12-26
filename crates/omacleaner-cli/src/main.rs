@@ -1,18 +1,21 @@
 use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use omacleaner_core::{
-    format_bytes, AntivirusEngine, AppConfig, AvScanScope, CategoryId, CleanupEngine,
-    DiskAnalyzer, EnvironmentInfo, HistoryStore, MaintenanceScheduler, RecommendationEngine,
-    RecommendedAction, ScheduleFrequency, StartupOptimizer, SystemPaths,
+    format_bytes, AntivirusEngine, AppConfig, AvScanScope, CategoryCleanSummary, CategoryId,
+    CleanExecutionReport, CleanupEngine, DiskAnalyzer, EnvironmentInfo, HistoryStore,
+    MaintenanceScheduler, RecommendationEngine, RecommendedAction, ScheduleFrequency,
+    StartupOptimizer, SystemDoctor, SystemPaths,
 };
 use std::collections::BTreeSet;
+use std::fs;
 use std::path::PathBuf;
+use std::time::Instant;
 
 #[derive(Parser)]
 #[command(
     name = "omacleaner-cli",
     version,
-    about = "OmaCleaner — Safe System Cleaner, Storage Analyzer, Optimizer & Antivirus for Omarchy Linux"
+    about = "OmaCleaner — Safe System Cleaner, Storage Analyzer, Optimizer, Doctor & 8-Layer EDR Shield for Omarchy Linux"
 )]
 struct Cli {
     /// Emit machine-readable JSON output
@@ -27,17 +30,26 @@ struct Cli {
 enum Commands {
     /// Inspect system environment, detected tools, and active Omarchy theme
     Status,
-    /// Scan all cleanup categories and report potential space recovery
+    /// Single-shot combined storage, cache & security summary (powers the Omarchy Quickshell plugin)
+    Summary,
+    /// Run 8-point Omarchy System Health & Security Doctor diagnostics (with optional Markdown/JSON export)
+    #[command(alias = "health")]
+    Doctor {
+        /// Export diagnostic report to a file (.md for Markdown, .json for JSON)
+        #[arg(long)]
+        export: Option<PathBuf>,
+    },
+    /// Scan all 13 cleanup categories and report potential space recovery
     Scan,
-    /// Clean selected or preset categories (defaults to dry-run unless --apply is passed or --quick/--deep)
+    /// Clean selected or preset categories
     Clean {
-        /// Run safe Quick Clean preset (low-risk user caches, thumbnails, temp files)
+        /// Run safe Quick Clean preset (low-risk user caches, dev caches, thumbnails, temp files)
         #[arg(long)]
         quick: bool,
-        /// Run Deep Clean across all available categories
+        /// Run Deep Clean across all 13 available categories
         #[arg(long)]
         deep: bool,
-        /// Explicit comma-separated category IDs (e.g. thumbnails,temp_files,user_app_cache)
+        /// Explicit comma-separated category IDs (e.g. thumbnails,temp_files,developer_caches)
         #[arg(long)]
         categories: Option<String>,
         /// Simulate deletions without modifying disk
@@ -46,15 +58,37 @@ enum Commands {
         /// Explicitly confirm permanent deletion for confirmation-gated categories (trash, orphaned_packages)
         #[arg(long)]
         confirm_high_risk: bool,
+        /// Comma-separated path prefixes or item labels to exclude during this run (or persist with --save-exclusions)
+        #[arg(long)]
+        exclude: Option<String>,
+        /// Persist `--exclude` rules into config.json
+        #[arg(long)]
+        save_exclusions: bool,
+        /// Remove a saved exclusion rule from config.json
+        #[arg(long)]
+        remove_exclusion: Option<String>,
+        /// List currently saved exclusion rules
+        #[arg(long)]
+        list_exclusions: bool,
     },
-    /// Analyze storage capacity, largest directories, category slices, and unusually large files
-    Analyze,
-    /// Generate intelligent cleanup recommendations from live system state
+    /// Analyze storage capacity, largest directories/files, stale project builds, and SHA-256 duplicate files
+    Analyze {
+        /// Explicitly clean a verified stale project build directory (e.g. ~/Projects/demo/target)
+        #[arg(long)]
+        clean_build: Option<PathBuf>,
+        /// Simulate `--clean-build` without deleting files
+        #[arg(long)]
+        dry_run: bool,
+        /// Move a verified duplicate file safely into Freedesktop Trash (~/.local/share/Trash)
+        #[arg(long)]
+        trash_duplicate: Option<PathBuf>,
+    },
+    /// Generate intelligent cleanup & security recommendations from live system state
     Recommendations,
-    /// Run Antivirus & Security Shield scans, quarantine management, and permission hardening
+    /// Run 8-layer Antivirus & EDR Security Shield scans, quarantine vault, custom signatures & integrity baselines
     #[command(alias = "av")]
     Antivirus {
-        /// Run Quick Security Scan (Downloads, Desktop, /tmp, Omarchy hooks, /proc, SSH/GPG perms)
+        /// Run Quick Security Scan (Downloads, Desktop, /tmp, Omarchy hooks, /proc, /proc/net, cron, SSH/GPG)
         #[arg(long)]
         quick: bool,
         /// Run Full Home & Temp Security Scan
@@ -66,7 +100,7 @@ enum Commands {
         /// Automatically isolate all file-based threats detected into the Quarantine Vault
         #[arg(long)]
         quarantine_all: bool,
-        /// Repair detected SSH, GPG, and hook file permission issues
+        /// Repair detected SSH, GPG, SUID, and hook file permission issues
         #[arg(long)]
         fix_permissions: bool,
         /// List items currently isolated in the Quarantine Vault
@@ -84,6 +118,18 @@ enum Commands {
         /// Add a custom threat signature as SHA256:NAME (stored in ~/.local/share/omacleaner/signatures.json)
         #[arg(long, value_name = "SHA256:NAME")]
         add_signature: Option<String>,
+        /// Remove a custom threat signature by SHA-256 hex digest
+        #[arg(long)]
+        remove_signature: Option<String>,
+        /// List all user-added custom SHA-256 signatures
+        #[arg(long)]
+        list_signatures: bool,
+        /// Seal a cryptographic SHA-256 integrity baseline of SSH, shell, and Omarchy hook configs
+        #[arg(long)]
+        baseline_save: bool,
+        /// Verify monitored persistence and SSH configs against the saved cryptographic baseline
+        #[arg(long)]
+        baseline_verify: bool,
     },
     /// List startup applications and active background services
     Startup,
@@ -95,6 +141,9 @@ enum Commands {
         /// Set schedule cadence: daily, weekly, or monthly
         #[arg(long)]
         frequency: Option<String>,
+        /// Enable or disable Quick Security Shield checks during scheduled maintenance
+        #[arg(long)]
+        av_scan: Option<bool>,
     },
     /// Execute unattended low-risk scheduled maintenance (invoked by systemd timer)
     Maintain {
@@ -103,10 +152,27 @@ enum Commands {
         #[arg(long)]
         dry_run: bool,
     },
-    /// Show recent cleanup audit history
+    /// Show or clear recent cleanup audit history
     History {
         #[arg(long, default_value_t = 15)]
         limit: usize,
+        /// Clear recorded cleanup history entries
+        #[arg(long)]
+        clear: bool,
+    },
+    /// Internal structured Polkit batch helper (single authorization prompt for root categories)
+    #[command(hide = true)]
+    PrivilegedBatch {
+        #[arg(long)]
+        categories: String,
+        #[arg(long, default_value_t = 2)]
+        pacman_keep: usize,
+        #[arg(long, default_value_t = 500)]
+        journal_mb: u64,
+        #[arg(long, default_value_t = 3)]
+        coredump_days: u64,
+        #[arg(long)]
+        confirm_high_risk: bool,
     },
 }
 
@@ -140,19 +206,92 @@ fn main() -> Result<()> {
                     env.active_theme_name.as_deref().unwrap_or("Tokyo Night (Default)")
                 );
                 println!(
-                    "Detected CLI : pacman={} paccache={} yay={} paru={} flatpak={} journalctl={} systemctl={} pkexec={} clamscan={} freshclam={}",
+                    "Detected CLI : pacman={} paccache={} yay={} paru={} flatpak={} docker={} podman={} journalctl={} coredumpctl={} systemctl={} pkexec={} clamscan={} btrfs={}",
                     env.has_pacman,
                     env.has_paccache,
                     env.has_yay,
                     env.has_paru,
                     env.has_flatpak,
+                    env.has_docker,
+                    env.has_podman,
                     env.has_journalctl,
+                    env.has_coredumpctl,
                     env.has_systemctl,
                     env.has_pkexec,
                     env.has_clamscan,
-                    env.has_freshclam
+                    env.has_btrfs
                 );
                 println!("Auto-Clean   : {}", sched.status_detail);
+            }
+        }
+        Commands::Summary => {
+            let summary = SystemDoctor::new(paths).quick_summary(&config);
+            if cli.json {
+                println!("{}", serde_json::to_string(&summary)?);
+            } else {
+                println!("=== OmaCleaner Quick Summary ===");
+                println!("Storage      : {}", summary.disk);
+                println!(
+                    "Quick Clean  : {}  |  Total Recoverable: {}",
+                    format_bytes(summary.scan.quick_clean_bytes),
+                    format_bytes(summary.scan.total_reclaimable_bytes)
+                );
+                println!(
+                    "Shield Score : {}/100 ({} finding(s), {} quarantined)",
+                    summary.av.report.security_score,
+                    summary.av.report.findings.len(),
+                    summary.quarantine_count
+                );
+            }
+        }
+        Commands::Doctor { export } => {
+            let report = SystemDoctor::new(paths).diagnose(&config);
+            if let Some(ref out_path) = export {
+                if let Some(parent) = out_path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent)?;
+                    }
+                }
+                let is_json_ext = out_path
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|e| e.eq_ignore_ascii_case("json"))
+                    .unwrap_or(false);
+                let body = if is_json_ext {
+                    serde_json::to_string_pretty(&report)?
+                } else {
+                    report.to_markdown()
+                };
+                fs::write(out_path, body)?;
+            }
+
+            if cli.json {
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                println!(
+                    "=== OmaCleaner System Doctor ({} ms) ===",
+                    report.duration_ms
+                );
+                println!(
+                    "Overall Health : {}/100 ({})  |  Security Shield: {}/100",
+                    report.health_score, report.health_grade, report.security_score
+                );
+                println!(
+                    "System         : {} ({})",
+                    report.distro_name,
+                    report.omarchy_version.as_deref().unwrap_or("Linux")
+                );
+                println!("------------------------------------------------------------");
+                for c in &report.checks {
+                    println!("  [{:<8}] {}", c.status.label(), c.title);
+                    println!("             {}", c.summary);
+                    if let Some(ref rem) = c.remediation {
+                        println!("             -> {rem}");
+                    }
+                }
+                if let Some(out_path) = export {
+                    println!("\nExported diagnostic report to {}", out_path.display());
+                }
             }
         }
         Commands::Scan => {
@@ -161,10 +300,7 @@ fn main() -> Result<()> {
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
-                println!(
-                    "=== Smart Cleanup Scan ({} ms) ===",
-                    report.duration_ms
-                );
+                println!("=== Smart Cleanup Scan ({} ms) ===", report.duration_ms);
                 for cat in &report.categories {
                     let state = if !cat.available {
                         "N/A"
@@ -174,7 +310,7 @@ fn main() -> Result<()> {
                         cat.category.risk_level().label()
                     };
                     println!(
-                        "  {:<32} {:>10}  [{:<16}]  {}",
+                        "  {:<34} {:>10}  [{:<16}]  {}",
                         cat.category.title(),
                         format_bytes(cat.reclaimable_bytes),
                         state,
@@ -198,7 +334,59 @@ fn main() -> Result<()> {
             categories,
             dry_run,
             confirm_high_risk,
+            exclude,
+            save_exclusions,
+            remove_exclusion,
+            list_exclusions,
         } => {
+            if let Some(rem) = remove_exclusion {
+                let removed = config.excluded_items.remove(rem.trim());
+                config.save(&paths)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "removed": rem,
+                            "existed": removed,
+                            "excluded_items": config.excluded_items,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "{} exclusion rule '{}'.",
+                        if removed { "Removed" } else { "No matching" },
+                        rem.trim()
+                    );
+                }
+                return Ok(());
+            }
+
+            if let Some(ref ex_csv) = exclude {
+                for tok in ex_csv.split(',') {
+                    let t = tok.trim();
+                    if !t.is_empty() {
+                        config.excluded_items.insert(t.to_string());
+                    }
+                }
+                if save_exclusions {
+                    config.save(&paths)?;
+                }
+            }
+
+            if list_exclusions {
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&config.excluded_items)?);
+                } else if config.excluded_items.is_empty() {
+                    println!("No cleanup exclusion rules configured.");
+                } else {
+                    println!("=== Configured Cleanup Exclusions ({}) ===", config.excluded_items.len());
+                    for r in &config.excluded_items {
+                        println!("  * {r}");
+                    }
+                }
+                return Ok(());
+            }
+
             let engine = CleanupEngine::new(paths);
             let mut selected = BTreeSet::new();
 
@@ -263,7 +451,7 @@ fn main() -> Result<()> {
                 );
                 for s in &report.category_summaries {
                     println!(
-                        "  {:<32} {:>10}  ({} items) — {}",
+                        "  {:<34} {:>10}  ({} items) — {}",
                         s.category.title(),
                         format_bytes(s.bytes_freed),
                         s.items_cleaned,
@@ -284,9 +472,55 @@ fn main() -> Result<()> {
                 );
             }
         }
-        Commands::Analyze => {
+        Commands::Analyze {
+            clean_build,
+            dry_run,
+            trash_duplicate,
+        } => {
             let analyzer = DiskAnalyzer::new(paths);
-            let report = analyzer.analyze(config.large_file_threshold_mb);
+            if let Some(build_dir) = clean_build {
+                let (bytes, items, note) = analyzer.clean_stale_build_artifact(&build_dir, dry_run)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "dry_run": dry_run,
+                            "bytes_freed": bytes,
+                            "items_cleaned": items,
+                            "status": note,
+                        }))?
+                    );
+                } else {
+                    println!("{note} — {} ({items} items)", format_bytes(bytes));
+                }
+                return Ok(());
+            }
+
+            if let Some(dup_file) = trash_duplicate {
+                let dest = analyzer.move_duplicate_to_trash(&dup_file)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "original_path": dup_file,
+                            "trashed_to": dest,
+                        }))?
+                    );
+                } else {
+                    println!(
+                        "Moved duplicate '{}' safely into Trash ({})",
+                        dup_file.display(),
+                        dest.display()
+                    );
+                }
+                return Ok(());
+            }
+
+            let report = analyzer.analyze_detailed(
+                config.large_file_threshold_mb,
+                config.stale_build_min_age_days,
+                config.duplicate_min_size_mb,
+            );
             if cli.json {
                 println!("{}", serde_json::to_string_pretty(&report)?);
             } else {
@@ -319,6 +553,44 @@ fn main() -> Result<()> {
                     );
                 }
                 println!(
+                    "\nStale Project Build Directories (>= {}d inactive, {} total):",
+                    config.stale_build_min_age_days,
+                    format_bytes(report.total_stale_build_bytes)
+                );
+                if report.stale_build_artifacts.is_empty() {
+                    println!("  None detected.");
+                } else {
+                    for b in &report.stale_build_artifacts {
+                        println!(
+                            "  {:>10}  [{:<26} • {:>3}d old]  {}",
+                            format_bytes(b.bytes),
+                            b.ecosystem,
+                            b.stale_days,
+                            b.artifact_path.display()
+                        );
+                    }
+                }
+                println!(
+                    "\nExact Duplicate File Groups (SHA-256 verified, {} wasted):",
+                    format_bytes(report.total_duplicate_wasted_bytes)
+                );
+                if report.duplicate_groups.is_empty() {
+                    println!("  None above {} MB threshold.", config.duplicate_min_size_mb);
+                } else {
+                    for g in &report.duplicate_groups {
+                        println!(
+                            "  {:>10} wasted ({} copies x {}, sha256={}...)",
+                            format_bytes(g.wasted_bytes),
+                            g.files.len(),
+                            format_bytes(g.each_bytes),
+                            &g.sha256[..12.min(g.sha256.len())]
+                        );
+                        for p in &g.files {
+                            println!("      - {}", p.display());
+                        }
+                    }
+                }
+                println!(
                     "\nUnusually Large Files (>= {} MB):",
                     config.large_file_threshold_mb
                 );
@@ -339,8 +611,13 @@ fn main() -> Result<()> {
         Commands::Recommendations => {
             let engine = CleanupEngine::new(paths.clone());
             let scan = engine.scan_all(&config, |_| {});
-            let disk = DiskAnalyzer::new(paths.clone()).analyze(config.large_file_threshold_mb);
-            let av_report = AntivirusEngine::new(paths).scan(AvScanScope::QuickScan, &config, |_| {});
+            let disk = DiskAnalyzer::new(paths.clone()).analyze_detailed(
+                config.large_file_threshold_mb,
+                config.stale_build_min_age_days,
+                config.duplicate_min_size_mb,
+            );
+            let av_report =
+                AntivirusEngine::new(paths).scan(AvScanScope::QuickScan, &config, |_| {});
             let recs = RecommendationEngine::generate_with_security(
                 &scan,
                 Some(&disk),
@@ -370,6 +647,10 @@ fn main() -> Result<()> {
             delete_quarantine,
             update_defs,
             add_signature,
+            remove_signature,
+            list_signatures,
+            baseline_save,
+            baseline_verify,
         } => {
             let av = AntivirusEngine::new(paths);
 
@@ -377,7 +658,8 @@ fn main() -> Result<()> {
                 let Some((hash, name)) = spec.split_once(':') else {
                     bail!("--add-signature expects SHA256:NAME, e.g. --add-signature <64-hex>:Trojan.Example");
                 };
-                let sig = av.add_custom_signature(hash, name, omacleaner_core::ThreatSeverity::High)?;
+                let sig =
+                    av.add_custom_signature(hash, name, omacleaner_core::ThreatSeverity::High)?;
                 if cli.json {
                     println!("{}", serde_json::to_string_pretty(&sig)?);
                 } else {
@@ -386,10 +668,101 @@ fn main() -> Result<()> {
                 return Ok(());
             }
 
+            if let Some(hash) = remove_signature {
+                let removed = av.remove_custom_signature(&hash)?;
+                if cli.json {
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "sha256": hash,
+                            "removed": removed,
+                        }))?
+                    );
+                } else if removed {
+                    println!("Removed custom signature {hash}");
+                } else {
+                    println!("No custom signature found matching {hash}");
+                }
+                return Ok(());
+            }
+
+            if list_signatures {
+                let sigs = av.list_custom_signatures();
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&sigs)?);
+                } else if sigs.is_empty() {
+                    println!("No custom user signatures configured.");
+                } else {
+                    println!("=== Custom SHA-256 Signatures ({}) ===", sigs.len());
+                    for s in &sigs {
+                        println!("  {} | [{}] {}", s.sha256, s.severity.label(), s.name);
+                    }
+                }
+                return Ok(());
+            }
+
+            if baseline_save {
+                let b = av.save_integrity_baseline()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&b)?);
+                } else {
+                    let present_count = b.files.iter().filter(|f| f.present).count();
+                    println!(
+                        "Sealed cryptographic SHA-256 integrity baseline ({} monitored slots, {} active files present).",
+                        b.files.len(),
+                        present_count
+                    );
+                }
+                return Ok(());
+            }
+
+            if baseline_verify {
+                let Some(ver) = av.verify_integrity_baseline() else {
+                    if cli.json {
+                        println!(
+                            "{}",
+                            serde_json::to_string_pretty(&serde_json::json!({
+                                "has_baseline": false,
+                            }))?
+                        );
+                    } else {
+                        println!("No integrity baseline saved yet. Run `omacleaner-cli av --baseline-save` first.");
+                    }
+                    return Ok(());
+                };
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&ver)?);
+                } else if ver.intact {
+                    println!(
+                        "Integrity Baseline INTACT — all {} monitored SSH, shell & Omarchy hook paths match snapshot from {}.",
+                        ver.checked_files,
+                        ver.baseline_created_at.format("%Y-%m-%d %H:%M:%S UTC")
+                    );
+                } else {
+                    println!(
+                        "Integrity Baseline DRIFT DETECTED ({} change(s) since {}):",
+                        ver.drifts.len(),
+                        ver.baseline_created_at.format("%Y-%m-%d %H:%M:%S UTC")
+                    );
+                    for d in &ver.drifts {
+                        println!(
+                            "  [{:<19}] {} — {}",
+                            d.change_kind,
+                            d.path.display(),
+                            d.detail
+                        );
+                    }
+                }
+                return Ok(());
+            }
+
             if update_defs {
                 let msg = av.update_definitions()?;
                 if cli.json {
-                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "status": msg }))?);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({ "status": msg }))?
+                    );
                 } else {
                     println!("{msg}");
                 }
@@ -407,7 +780,10 @@ fn main() -> Result<()> {
                         }))?
                     );
                 } else {
-                    println!("Restored quarantined item '{id}' to {} (mode 0600)", restored_to.display());
+                    println!(
+                        "Restored quarantined item '{id}' to {} (mode 0600)",
+                        restored_to.display()
+                    );
                 }
                 return Ok(());
             }
@@ -423,7 +799,10 @@ fn main() -> Result<()> {
                         }))?
                     );
                 } else {
-                    println!("Permanently deleted quarantined item '{id}' ({})", format_bytes(freed));
+                    println!(
+                        "Permanently deleted quarantined item '{id}' ({})",
+                        format_bytes(freed)
+                    );
                 }
                 return Ok(());
             }
@@ -522,9 +901,9 @@ fn main() -> Result<()> {
                             .path
                             .as_ref()
                             .map(|p| p.display().to_string())
-                            .unwrap_or_else(|| "Active Process".to_string());
+                            .unwrap_or_else(|| "Active Process / Socket".to_string());
                         println!(
-                            "  [{:<8}] {:<30} | {} ({})",
+                            "  [{:<8}] {:<34} | {} ({})",
                             f.severity.label(),
                             f.signature_name,
                             loc,
@@ -534,7 +913,10 @@ fn main() -> Result<()> {
                     }
                 }
                 if !quarantined.is_empty() {
-                    println!("\nQuarantined {} threat(s) into Quarantine Vault.", quarantined.len());
+                    println!(
+                        "\nQuarantined {} threat(s) into Quarantine Vault.",
+                        quarantined.len()
+                    );
                 }
                 if !fixed_perms.is_empty() {
                     println!("\nPermission Repairs:");
@@ -588,11 +970,19 @@ fn main() -> Result<()> {
                 }
             }
         }
-        Commands::Schedule { enable, frequency } => {
+        Commands::Schedule {
+            enable,
+            frequency,
+            av_scan,
+        } => {
             let scheduler = MaintenanceScheduler::new(paths);
             let mut mutated = false;
             if let Some(en) = enable {
                 config.auto_maintenance_enabled = en;
+                mutated = true;
+            }
+            if let Some(av_en) = av_scan {
+                config.av_auto_scan_on_maintenance = av_en;
                 mutated = true;
             }
             if let Some(freq_str) = frequency {
@@ -615,6 +1005,7 @@ fn main() -> Result<()> {
                 println!("=== Automatic Maintenance Schedule ===");
                 println!("Enabled   : {}", st.enabled);
                 println!("Frequency : {}", st.frequency.label());
+                println!("AV Shield : {}", config.av_auto_scan_on_maintenance);
                 println!("Timer     : {}", st.timer_unit_path.display());
                 println!("Status    : {}", st.status_detail);
             }
@@ -630,10 +1021,22 @@ fn main() -> Result<()> {
                     format_bytes(report.total_bytes_freed),
                     report.total_items_cleaned
                 );
+                for w in &report.warnings {
+                    println!("  ! {w}");
+                }
             }
         }
-        Commands::History { limit } => {
+        Commands::History { limit, clear } => {
             let store = HistoryStore::new(paths);
+            if clear {
+                store.clear_entries()?;
+                if cli.json {
+                    println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "cleared": true }))?);
+                } else {
+                    println!("Cleared cleanup history.");
+                }
+                return Ok(());
+            }
             let mut entries = store.load_entries();
             entries.truncate(limit);
             if cli.json {
@@ -653,6 +1056,73 @@ fn main() -> Result<()> {
                     );
                 }
             }
+        }
+        Commands::PrivilegedBatch {
+            categories,
+            pacman_keep,
+            journal_mb,
+            coredump_days,
+            confirm_high_risk,
+        } => {
+            let start = Instant::now();
+            config.pacman_keep_versions = pacman_keep.clamp(1, 5);
+            config.journal_max_size_mb = journal_mb.clamp(50, 10_240);
+            config.coredump_min_age_days = coredump_days.clamp(0, 365);
+
+            let engine = CleanupEngine::new(paths);
+            let mut total_bytes_freed = 0u64;
+            let mut total_items_cleaned = 0usize;
+            let mut summaries = Vec::new();
+            let mut warnings = Vec::new();
+
+            for raw_id in categories.split(',') {
+                let id = raw_id.trim();
+                if id.is_empty() {
+                    continue;
+                }
+                let Some(cat) = CategoryId::from_id(id) else {
+                    bail!("Invalid privileged category '{id}'");
+                };
+                if !cat.requires_root() {
+                    bail!("Category '{id}' does not belong in privileged-batch");
+                }
+                if cat.requires_confirmation() && !confirm_high_risk {
+                    warnings.push(format!("Skipped {} (unconfirmed)", cat.title()));
+                    continue;
+                }
+                match engine.execute_single_category(cat, &config, false) {
+                    Ok((b, items, note)) => {
+                        total_bytes_freed = total_bytes_freed.saturating_add(b);
+                        total_items_cleaned += items;
+                        summaries.push(CategoryCleanSummary {
+                            category: cat,
+                            bytes_freed: b,
+                            items_cleaned: items,
+                            status: note,
+                        });
+                    }
+                    Err(e) => {
+                        warnings.push(format!("{}: {e}", cat.title()));
+                        summaries.push(CategoryCleanSummary {
+                            category: cat,
+                            bytes_freed: 0,
+                            items_cleaned: 0,
+                            status: format!("Failed: {e}"),
+                        });
+                    }
+                }
+            }
+
+            let rep = CleanExecutionReport {
+                dry_run: false,
+                trigger: "Polkit Privileged Batch".to_string(),
+                total_bytes_freed,
+                total_items_cleaned,
+                duration_ms: start.elapsed().as_millis() as u64,
+                category_summaries: summaries,
+                warnings,
+            };
+            println!("{}", serde_json::to_string(&rep)?);
         }
     }
 

@@ -17,12 +17,13 @@ const EXCLUDED_CACHE_DIRS: &[&str] = &[
     "quickshell",
     "omarchy",
     "omacleaner",
+    "omacleaner-build",
     "keyring",
     "fontconfig", // kept warm to avoid slow app startup font rebuilds unless explicitly needed
     "ibus",
     "fcitx5",
     "pipewire",
-    " speech-dispatcher",
+    "speech-dispatcher",
 ];
 
 pub fn scan_user_app_cache(paths: &SystemPaths) -> CategoryScanResult {
@@ -90,7 +91,7 @@ pub fn scan_user_app_cache(paths: &SystemPaths) -> CategoryScanResult {
         }
     }
 
-    items.sort_by(|a, b| b.size_bytes.cmp(&a.size_bytes));
+    items.sort_by_key(|a| std::cmp::Reverse(a.size_bytes));
     let status_note = if items.is_empty() {
         "Application caches are minimal".to_string()
     } else {
@@ -182,12 +183,20 @@ fn classify_cache_label(dir_name: &str) -> String {
         "nvidia" => "NVIDIA GLCache / Compute Cache".to_string(),
         "pip" => "Python pip Wheel & HTTP Cache".to_string(),
         "uv" => "Python uv Package Cache".to_string(),
+        "ruff" => "Python Ruff Linter Cache".to_string(),
+        "mypy" => "Python mypy Typecheck Cache".to_string(),
         "go-build" => "Go Compiler Build Cache".to_string(),
+        "zig" => "Zig Global Compiler Cache".to_string(),
+        "sccache" | "ccache" => format!("Compiler Object Cache ({dir_name})"),
         "pnpm" => "pnpm Content-Addressable Store Cache".to_string(),
         "yarn" => "Yarn Package Cache".to_string(),
         "npm" => "npm Package Cache".to_string(),
+        "ms-playwright" | "Cypress" => format!("Browser Test Runner Cache ({dir_name})"),
+        "huggingface" => "Hugging Face Hub Model/Dataset Cache".to_string(),
         "spotify" => "Spotify Streaming Audio Cache".to_string(),
         "obsidian" => "Obsidian Render Cache".to_string(),
+        "zed" => "Zed Editor Telemetry & Language Cache".to_string(),
+        "nvim" => "Neovim Plugin & Lua Bytecode Cache".to_string(),
         "kdenlive" => "Kdenlive Proxy & Preview Cache".to_string(),
         _ => format!("App Cache: {dir_name}"),
     }
