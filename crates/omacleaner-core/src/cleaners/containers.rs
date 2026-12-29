@@ -219,20 +219,21 @@ pub fn clean_containers(
         let _ = PrivilegeRunner::run_user("podman", &["image", "prune", "-f"], &[]);
     }
     if has_docker_items && env_info.has_docker && is_docker_socket_present() {
-        // Strictly prune builder cache & dangling untagged images ONLY — never containers or volumes!
-        let _ = PrivilegeRunner::run_user("docker", &["builder", "prune", "-f"], &[]);
-        let _ = PrivilegeRunner::run_user("docker", &["image", "prune", "-f"], &[]);
+        // Strictly prune Docker builder cache ONLY — never containers, images, or volumes!
+        let _ = PrivilegeRunner::run_user("docker", DOCKER_PRUNE_ARGS, &[]);
     }
 
     Ok((
         scan.reclaimable_bytes,
         scan.items.len(),
         format!(
-            "Pruned {} dangling container build cache / image layer item(s)",
+            "Pruned {} container build cache / dangling Podman layer item(s)",
             scan.items.len()
         ),
     ))
 }
+
+const DOCKER_PRUNE_ARGS: &[&str] = &["builder", "prune", "-f"];
 
 fn is_docker_socket_present() -> bool {
     if let Ok(rt) = env::var("XDG_RUNTIME_DIR") {
@@ -251,4 +252,18 @@ fn parse_docker_size(raw: &str) -> Option<u64> {
     let pos = trimmed.find(|c: char| c.is_ascii_alphabetic())?;
     let (num, unit) = trimmed.split_at(pos);
     parse_human_size(&format!("{} {}", num.trim(), unit.trim()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DOCKER_PRUNE_ARGS;
+
+    #[test]
+    fn docker_prune_only_touches_builder_cache() {
+        assert_eq!(DOCKER_PRUNE_ARGS, &["builder", "prune", "-f"]);
+        assert!(!DOCKER_PRUNE_ARGS.contains(&"image"));
+        assert!(!DOCKER_PRUNE_ARGS.contains(&"container"));
+        assert!(!DOCKER_PRUNE_ARGS.contains(&"volume"));
+        assert!(!DOCKER_PRUNE_ARGS.contains(&"system"));
+    }
 }
